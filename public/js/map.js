@@ -32,8 +32,9 @@
   var ZOOM_MIN = 1, ZOOM_MAX = 16; // 最大 16×,与 geoguide 同款底图拉齐(其验证过的干净天花板)
   // 城市点基准屏幕半径(px),随场次数增大(面积感 ∝ 场次,sqrt)。放大按 1/s 反缩,屏幕尺寸恒定。
   // 公式 r(count) = min(DOT_R_MIN + DOT_K*sqrt(count), DOT_R_MAX)
-  var DOT_R_MIN = 3.5, DOT_K = 2.1, DOT_R_MAX = 13;
-  var DOT_STROKE = 1.5;       // 城市点描边宽度,随 1/s 反缩
+  // 折中平衡参数(2026-11-11):兼顾清晰辨识与精细制图，黑包边高对比度，尺寸取大/小之间的黄金折中
+  var DOT_R_MIN = 2.8, DOT_K = 1.6, DOT_R_MAX = 10.0;
+  var DOT_STROKE = 1.4;       // 城市点描边宽度,随 1/s 反缩
 
   // 城市点聚合(zoom-out 拥挤治理):任两可见点**圆盘相交(圆心距 < 半径和)**即聚合(传递相连),
   // 圆心取成员平均、外加大标数字显示成员城数。聚合把**点的尺寸**计入判定 —— 场次多的城市圆大
@@ -46,7 +47,7 @@
   //    2026-09-15 设定:点聚合点永不放大(放大交给滚轮/双指/±按钮);阈值定为 20 让「十几城」
   //    能直接开列表;超过 20 城的超大簇列表过长,故不可点。
   var CLUSTER_PICK_MAX = 20;
-  var CLUSTER_FS = 11;        // 聚合点内数字字号(px,随 1/s 反缩,屏幕恒定)
+  var CLUSTER_FS = 9.5;       // 聚合点内数字字号(px,随 1/s 反缩,屏幕恒定)
 
   // 悬浮黑卡让位(2026-09-15):黑卡必须整体落在**当前悬停目标的命中圆之外**。
   // 见 placeTip 注释 —— 偏移量取「命中半径 + TIP_CLEAR_GAP」,不再用固定 12px。
@@ -86,78 +87,89 @@
   // 2026-09-06:修正 18.25–20.5°N 段。原表该段压平在 ~411(近 20°N 才陡降),
   // 与 world.svg 实际绘制的海南岛不符 → 海口(20.04°N)点偏到岛南岸外。
   // 现按岛岸实测重拟合:岛北岸(海口侧,lon~110.2)y≈406,南岸(三亚侧)y≈411.5,单调接续两端。
+  // 2026-11-28:修正南半球 -55°–0° 段。原表受新西兰 bbox 含亚南极群岛拖累,-33° 以南明显偏南
+  // (墨尔本落入巴斯海峡、悉尼偏出东岸入海)。实测 world.svg 严格关于赤道(y=463.0)对称,
+  // 现用北半球实测表镜像对称生成南半球(0°–62°N 逐字不变),悉尼/墨尔本/奥克兰等误差 <0.5px。
   var LAT_Y = [
-    [-41.00,600.8],[-40.75,600.0],[-40.50,598.8],[-40.25,597.5],[-40.00,596.2],[-39.75,
-    594.9],[-39.50,593.6],[-39.25,592.3],[-39.00,591.0],[-38.75,589.7],[-38.50,588.4],
-    [-38.25,587.0],[-38.00,585.7],[-37.75,584.4],[-37.50,583.1],[-37.25,581.8],[-37.00,
-    580.5],[-36.75,579.1],[-36.50,577.8],[-36.25,576.6],[-36.00,575.3],[-35.75,574.0],
-    [-35.50,572.7],[-35.25,571.5],[-35.00,570.3],[-34.75,569.0],[-34.50,567.8],[-34.25,
-    566.7],[-34.00,565.5],[-33.75,564.3],[-33.50,563.2],[-33.25,562.1],[-33.00,561.0],
-    [-32.75,560.0],[-32.50,558.9],[-32.25,557.9],[-32.00,557.0],[-31.75,556.0],[-31.50,
-    555.1],[-31.25,554.2],[-31.00,553.3],[-30.75,552.4],[-30.50,551.5],[-30.25,550.7],
-    [-30.00,549.9],[-29.75,549.1],[-29.50,548.3],[-29.25,547.5],[-29.00,546.7],[-28.75,
-    546.0],[-28.50,545.2],[-28.25,544.5],[-28.00,543.7],[-27.75,542.9],[-27.50,542.2],
-    [-27.25,541.5],[-27.00,540.8],[-26.75,540.1],[-26.50,539.4],[-26.25,538.7],[-26.00,
-    538.0],[-25.75,537.3],[-25.50,536.5],[-25.25,535.8],[-25.00,535.1],[-24.75,534.4],
-    [-24.50,533.6],[-24.25,532.9],[-24.00,532.1],[-23.75,531.3],[-23.50,530.6],[-23.25,
-    529.8],[-23.00,529.0],[-22.75,528.2],[-22.50,527.3],[-22.25,526.5],[-22.00,525.7],
-    [-21.75,524.9],[-21.50,524.1],[-21.25,523.3],[-21.00,522.6],[-20.75,521.8],[-20.50,
-    521.0],[-20.25,520.3],[-20.00,519.6],[-19.75,518.9],[-19.50,518.2],[-19.25,517.6],
-    [-19.00,517.0],[-18.75,516.7],[-18.50,515.6],[-18.25,514.2],[-18.00,512.8],[-17.75,
-    511.6],[-17.50,510.9],[-17.25,510.5],[-17.00,510.2],[-16.75,510.0],[-16.50,509.8],
-    [-16.25,509.3],[-16.00,508.7],[-15.75,508.0],[-15.50,507.3],[-15.25,506.6],[-15.00,
-    505.8],[-14.75,505.1],[-14.50,504.2],[-14.25,503.4],[-14.00,502.6],[-13.75,501.9],
-    [-13.50,501.1],[-13.25,500.3],[-13.00,499.6],[-12.75,499.0],[-12.50,498.3],[-12.25,
-    497.6],[-12.00,497.0],[-11.75,496.3],[-11.50,495.7],[-11.25,495.1],[-11.00,494.4],
-    [-10.75,493.7],[-10.50,493.1],[-10.25,492.4],[-10.00,491.6],[-9.75,490.8],[-9.50,
-    490.0],[-9.25,489.2],[-9.00,488.2],[-8.75,487.2],[-8.50,486.4],[-8.25,485.5],[-8.00,
-    484.7],[-7.75,483.9],[-7.50,483.1],[-7.25,482.4],[-7.00,481.6],[-6.75,480.9],[-6.50,
-    480.2],[-6.25,479.5],[-6.00,478.8],[-5.75,478.1],[-5.50,477.5],[-5.25,476.8],[-5.00,
-    476.1],[-4.75,475.5],[-4.50,474.8],[-4.25,474.2],[-4.00,473.6],[-3.75,472.9],[-3.50,
-    472.3],[-3.25,471.6],[-3.00,471.0],[-2.75,470.3],[-2.50,469.6],[-2.25,469.0],[-2.00,
-    468.3],[-1.75,467.6],[-1.50,466.9],[-1.25,466.3],[-1.00,465.6],[-0.75,465.0],[-0.50,
-    464.3],[-0.25,463.7],[0.00,463.0],[0.25,462.3],[0.50,461.6],[0.75,460.9],[1.00,460.2],
-    [1.25,459.4],[1.50,458.6],[1.75,457.7],[2.00,456.6],[2.25,455.6],[2.50,454.5],[2.75,
-    453.6],[3.00,452.9],[3.25,452.4],[3.50,452.2],[3.75,452.1],[4.00,451.9],[4.25,451.1],
-    [4.50,450.3],[4.75,449.6],[5.00,448.9],[5.25,448.2],[5.50,447.5],[5.75,446.7],[6.00,
-    446.0],[6.25,445.3],[6.50,444.6],[6.75,443.9],[7.00,443.2],[7.25,442.5],[7.50,441.9],
-    [7.75,441.2],[8.00,440.5],[8.25,440.0],[8.50,439.5],[8.75,438.9],[9.00,438.4],[9.25,
-    437.9],[9.50,437.3],[9.75,436.6],[10.00,435.7],[10.25,434.3],[10.50,433.0],[10.75,
-    432.1],[11.00,431.3],[11.25,430.7],[11.50,430.1],[11.75,429.6],[12.00,429.1],[12.25,
-    428.5],[12.50,427.8],[12.75,427.1],[13.00,426.3],[13.25,425.6],[13.50,424.9],[13.75,
-    424.2],[14.00,423.6],[14.25,423.1],[14.50,422.6],[14.75,422.0],[15.00,421.2],[15.25,
-    419.8],[15.50,418.7],[15.75,418.4],[16.00,417.8],[16.25,417.1],[16.50,416.5],[16.75,
-    415.7],[17.00,414.9],[17.25,414.0],[17.50,412.9],[17.75,412.1],[18.00,411.6],[18.25,
-    411.5],[18.50,411.0],[18.75,410.5],[19.00,410.0],[19.25,409.2],[19.50,408.4],[19.75,
-    407.4],[20.00,406.5],[20.25,405.5],[20.50,404.5],[20.75,403.4],[21.00,402.0],[21.25,
-    401.7],[21.50,401.3],[21.75,400.7],[22.00,400.1],[22.25,399.4],[22.50,398.7],[22.75,
-    397.9],[23.00,397.2],[23.25,396.4],[23.50,395.6],[23.75,394.8],[24.00,394.0],[24.25,
-    393.2],[24.50,392.4],[24.75,391.6],[25.00,390.8],[25.25,390.0],[25.50,389.3],[25.75,
-    388.6],[26.00,387.8],[26.25,387.0],[26.50,386.3],[26.75,385.5],[27.00,384.7],[27.25,
-    383.9],[27.50,383.1],[27.75,382.3],[28.00,381.5],[28.25,380.7],[28.50,379.9],[28.75,
-    379.2],[29.00,378.5],[29.25,377.7],[29.50,377.0],[29.75,376.2],[30.00,375.4],[30.25,
-    374.6],[30.50,373.8],[30.75,373.0],[31.00,372.1],[31.25,371.3],[31.50,370.5],[31.75,
-    369.7],[32.00,368.9],[32.25,368.0],[32.50,367.2],[32.75,366.4],[33.00,365.5],[33.25,
-    364.7],[33.50,363.8],[33.75,363.0],[34.00,362.1],[34.25,361.2],[34.50,360.4],[34.75,
-    359.5],[35.00,358.6],[35.25,357.7],[35.50,356.8],[35.75,355.9],[36.00,355.0],[36.25,
-    354.0],[36.50,353.1],[36.75,352.2],[37.00,351.3],[37.25,350.4],[37.50,349.5],[37.75,
-    348.6],[38.00,347.7],[38.25,346.8],[38.50,345.9],[38.75,345.0],[39.00,344.2],[39.25,
-    343.3],[39.50,342.4],[39.75,341.5],[40.00,340.6],[40.25,339.7],[40.50,338.9],[40.75,
-    338.0],[41.00,337.2],[41.25,336.3],[41.50,335.4],[41.75,334.5],[42.00,333.6],[42.25,
-    332.7],[42.50,331.7],[42.75,330.7],[43.00,329.5],[43.25,328.1],[43.50,326.8],[43.75,
-    325.7],[44.00,325.0],[44.25,324.7],[44.50,324.5],[44.75,324.4],[45.00,324.1],[45.25,
-    323.2],[45.50,321.3],[45.75,319.1],[46.00,317.7],[46.25,316.9],[46.50,315.2],[46.75,
-    313.8],[47.00,313.3],[47.25,313.1],[47.50,312.2],[47.75,310.9],[48.00,309.4],[48.25,
-    308.1],[48.50,307.2],[48.75,306.6],[49.00,305.6],[49.25,304.6],[49.50,303.5],[49.75,
-    302.4],[50.00,301.2],[50.25,300.0],[50.50,298.7],[50.75,297.4],[51.00,296.1],[51.25,
-    294.7],[51.50,293.4],[51.75,292.1],[52.00,290.8],[52.25,289.5],[52.50,288.3],[52.75,
-    287.2],[53.00,286.1],[53.25,285.2],[53.50,284.7],[53.75,283.9],[54.00,282.9],[54.25,
-    281.8],[54.50,280.6],[54.75,279.4],[55.00,278.2],[55.25,277.0],[55.50,275.8],[55.75,
-    274.7],[56.00,273.5],[56.25,272.2],[56.50,270.9],[56.75,269.5],[57.00,268.2],[57.25,
-    267.1],[57.50,266.0],[57.75,265.0],[58.00,263.8],[58.25,262.4],[58.50,260.6],[58.75,
-    258.4],[59.00,255.9],[59.25,253.2],[59.50,250.3],[59.75,247.3],[60.00,244.1],[60.25,
-    240.8],[60.50,237.5],[60.75,234.1],[61.00,230.7],[61.25,227.3],[61.50,224.0],[61.75,
-    220.8],[62.00,218.7]
+    [-55.00,647.8],[-54.75,646.6],[-54.50,645.4],[-54.25,644.2],[-54.00,643.1],[-53.75,642.1],
+    [-53.50,641.3],[-53.25,640.8],[-53.00,639.9],[-52.75,638.8],[-52.50,637.7],[-52.25,636.5],
+    [-52.00,635.2],[-51.75,633.9],[-51.50,632.6],[-51.25,631.3],[-51.00,629.9],[-50.75,628.6],
+    [-50.50,627.3],[-50.25,626.0],[-50.00,624.8],[-49.75,623.6],[-49.50,622.5],[-49.25,621.4],
+    [-49.00,620.4],[-48.75,619.4],[-48.50,618.8],[-48.25,617.9],[-48.00,616.6],[-47.75,615.1],
+    [-47.50,613.8],[-47.25,612.9],[-47.00,612.7],[-46.75,612.2],[-46.50,610.8],[-46.25,609.1],
+    [-46.00,608.3],[-45.75,606.9],[-45.50,604.7],[-45.25,602.8],[-45.00,601.9],[-44.75,601.6],
+    [-44.50,601.5],[-44.25,601.3],[-44.00,601.0],[-43.75,600.3],[-43.50,599.2],[-43.25,597.9],
+    [-43.00,596.5],[-42.75,595.3],[-42.50,594.3],[-42.25,593.3],[-42.00,592.4],[-41.75,591.5],
+    [-41.50,590.6],[-41.25,589.7],[-41.00,588.8],[-40.75,588.0],[-40.50,587.1],[-40.25,586.3],
+    [-40.00,585.4],[-39.75,584.5],[-39.50,583.6],[-39.25,582.7],[-39.00,581.8],[-38.75,581.0],
+    [-38.50,580.1],[-38.25,579.2],[-38.00,578.3],[-37.75,577.4],[-37.50,576.5],[-37.25,575.6],
+    [-37.00,574.7],[-36.75,573.8],[-36.50,572.9],[-36.25,572.0],[-36.00,571.0],[-35.75,570.1],
+    [-35.50,569.2],[-35.25,568.3],[-35.00,567.4],[-34.75,566.5],[-34.50,565.6],[-34.25,564.8],
+    [-34.00,563.9],[-33.75,563.0],[-33.50,562.2],[-33.25,561.3],[-33.00,560.5],[-32.75,559.6],
+    [-32.50,558.8],[-32.25,558.0],[-32.00,557.1],[-31.75,556.3],[-31.50,555.5],[-31.25,554.7],
+    [-31.00,553.9],[-30.75,553.0],[-30.50,552.2],[-30.25,551.4],[-30.00,550.6],[-29.75,549.8],
+    [-29.50,549.0],[-29.25,548.3],[-29.00,547.5],[-28.75,546.8],[-28.50,546.1],[-28.25,545.3],
+    [-28.00,544.5],[-27.75,543.7],[-27.50,542.9],[-27.25,542.1],[-27.00,541.3],[-26.75,540.5],
+    [-26.50,539.7],[-26.25,539.0],[-26.00,538.2],[-25.75,537.4],[-25.50,536.7],[-25.25,536.0],
+    [-25.00,535.2],[-24.75,534.4],[-24.50,533.6],[-24.25,532.8],[-24.00,532.0],[-23.75,531.2],
+    [-23.50,530.4],[-23.25,529.6],[-23.00,528.8],[-22.75,528.1],[-22.50,527.3],[-22.25,526.6],
+    [-22.00,525.9],[-21.75,525.3],[-21.50,524.7],[-21.25,524.3],[-21.00,524.0],[-20.75,522.6],
+    [-20.50,521.5],[-20.25,520.5],[-20.00,519.5],[-19.75,518.6],[-19.50,517.6],[-19.25,516.8],
+    [-19.00,516.0],[-18.75,515.5],[-18.50,515.0],[-18.25,514.5],[-18.00,514.4],[-17.75,513.9],
+    [-17.50,513.1],[-17.25,512.0],[-17.00,511.1],[-16.75,510.3],[-16.50,509.5],[-16.25,508.9],
+    [-16.00,508.2],[-15.75,507.6],[-15.50,507.3],[-15.25,506.2],[-15.00,504.8],[-14.75,504.0],
+    [-14.50,503.4],[-14.25,502.9],[-14.00,502.4],[-13.75,501.8],[-13.50,501.1],[-13.25,500.4],
+    [-13.00,499.7],[-12.75,498.9],[-12.50,498.2],[-12.25,497.5],[-12.00,496.9],[-11.75,496.4],
+    [-11.50,495.9],[-11.25,495.3],[-11.00,494.7],[-10.75,493.9],[-10.50,493.0],[-10.25,491.7],
+    [-10.00,490.3],[-9.75,489.4],[-9.50,488.7],[-9.25,488.1],[-9.00,487.6],[-8.75,487.1],
+    [-8.50,486.5],[-8.25,486.0],[-8.00,485.5],[-7.75,484.8],[-7.50,484.1],[-7.25,483.5],
+    [-7.00,482.8],[-6.75,482.1],[-6.50,481.4],[-6.25,480.7],[-6.00,480.0],[-5.75,479.3],
+    [-5.50,478.5],[-5.25,477.8],[-5.00,477.1],[-4.75,476.4],[-4.50,475.7],[-4.25,474.9],
+    [-4.00,474.1],[-3.75,473.9],[-3.50,473.8],[-3.25,473.6],[-3.00,473.1],[-2.75,472.4],
+    [-2.50,471.5],[-2.25,470.4],[-2.00,469.4],[-1.75,468.3],[-1.50,467.4],[-1.25,466.6],
+    [-1.00,465.8],[-0.75,465.1],[-0.50,464.4],[-0.25,463.7],[0.00,463.0],[0.25,462.3],
+    [0.50,461.6],[0.75,460.9],[1.00,460.2],[1.25,459.4],[1.50,458.6],[1.75,457.7],
+    [2.00,456.6],[2.25,455.6],[2.50,454.5],[2.75,453.6],[3.00,452.9],[3.25,452.4],
+    [3.50,452.2],[3.75,452.1],[4.00,451.9],[4.25,451.1],[4.50,450.3],[4.75,449.6],
+    [5.00,448.9],[5.25,448.2],[5.50,447.5],[5.75,446.7],[6.00,446.0],[6.25,445.3],
+    [6.50,444.6],[6.75,443.9],[7.00,443.2],[7.25,442.5],[7.50,441.9],[7.75,441.2],
+    [8.00,440.5],[8.25,440.0],[8.50,439.5],[8.75,438.9],[9.00,438.4],[9.25,437.9],
+    [9.50,437.3],[9.75,436.6],[10.00,435.7],[10.25,434.3],[10.50,433.0],[10.75,432.1],
+    [11.00,431.3],[11.25,430.7],[11.50,430.1],[11.75,429.6],[12.00,429.1],[12.25,428.5],
+    [12.50,427.8],[12.75,427.1],[13.00,426.3],[13.25,425.6],[13.50,424.9],[13.75,424.2],
+    [14.00,423.6],[14.25,423.1],[14.50,422.6],[14.75,422.0],[15.00,421.2],[15.25,419.8],
+    [15.50,418.7],[15.75,418.4],[16.00,417.8],[16.25,417.1],[16.50,416.5],[16.75,415.7],
+    [17.00,414.9],[17.25,414.0],[17.50,412.9],[17.75,412.1],[18.00,411.6],[18.25,411.5],
+    [18.50,411.0],[18.75,410.5],[19.00,410.0],[19.25,409.2],[19.50,408.4],[19.75,407.4],
+    [20.00,406.5],[20.25,405.5],[20.50,404.5],[20.75,403.4],[21.00,402.0],[21.25,401.7],
+    [21.50,401.3],[21.75,400.7],[22.00,400.1],[22.25,399.4],[22.50,398.7],[22.75,397.9],
+    [23.00,397.2],[23.25,396.4],[23.50,395.6],[23.75,394.8],[24.00,394.0],[24.25,393.2],
+    [24.50,392.4],[24.75,391.6],[25.00,390.8],[25.25,390.0],[25.50,389.3],[25.75,388.6],
+    [26.00,387.8],[26.25,387.0],[26.50,386.3],[26.75,385.5],[27.00,384.7],[27.25,383.9],
+    [27.50,383.1],[27.75,382.3],[28.00,381.5],[28.25,380.7],[28.50,379.9],[28.75,379.2],
+    [29.00,378.5],[29.25,377.7],[29.50,377.0],[29.75,376.2],[30.00,375.4],[30.25,374.6],
+    [30.50,373.8],[30.75,373.0],[31.00,372.1],[31.25,371.3],[31.50,370.5],[31.75,369.7],
+    [32.00,368.9],[32.25,368.0],[32.50,367.2],[32.75,366.4],[33.00,365.5],[33.25,364.7],
+    [33.50,363.8],[33.75,363.0],[34.00,362.1],[34.25,361.2],[34.50,360.4],[34.75,359.5],
+    [35.00,358.6],[35.25,357.7],[35.50,356.8],[35.75,355.9],[36.00,355.0],[36.25,354.0],
+    [36.50,353.1],[36.75,352.2],[37.00,351.3],[37.25,350.4],[37.50,349.5],[37.75,348.6],
+    [38.00,347.7],[38.25,346.8],[38.50,345.9],[38.75,345.0],[39.00,344.2],[39.25,343.3],
+    [39.50,342.4],[39.75,341.5],[40.00,340.6],[40.25,339.7],[40.50,338.9],[40.75,338.0],
+    [41.00,337.2],[41.25,336.3],[41.50,335.4],[41.75,334.5],[42.00,333.6],[42.25,332.7],
+    [42.50,331.7],[42.75,330.7],[43.00,329.5],[43.25,328.1],[43.50,326.8],[43.75,325.7],
+    [44.00,325.0],[44.25,324.7],[44.50,324.5],[44.75,324.4],[45.00,324.1],[45.25,323.2],
+    [45.50,321.3],[45.75,319.1],[46.00,317.7],[46.25,316.9],[46.50,315.2],[46.75,313.8],
+    [47.00,313.3],[47.25,313.1],[47.50,312.2],[47.75,310.9],[48.00,309.4],[48.25,308.1],
+    [48.50,307.2],[48.75,306.6],[49.00,305.6],[49.25,304.6],[49.50,303.5],[49.75,302.4],
+    [50.00,301.2],[50.25,300.0],[50.50,298.7],[50.75,297.4],[51.00,296.1],[51.25,294.7],
+    [51.50,293.4],[51.75,292.1],[52.00,290.8],[52.25,289.5],[52.50,288.3],[52.75,287.2],
+    [53.00,286.1],[53.25,285.2],[53.50,284.7],[53.75,283.9],[54.00,282.9],[54.25,281.8],
+    [54.50,280.6],[54.75,279.4],[55.00,278.2],[55.25,277.0],[55.50,275.8],[55.75,274.7],
+    [56.00,273.5],[56.25,272.2],[56.50,270.9],[56.75,269.5],[57.00,268.2],[57.25,267.1],
+    [57.50,266.0],[57.75,265.0],[58.00,263.8],[58.25,262.4],[58.50,260.6],[58.75,258.4],
+    [59.00,255.9],[59.25,253.2],[59.50,250.3],[59.75,247.3],[60.00,244.1],[60.25,240.8],
+    [60.50,237.5],[60.75,234.1],[61.00,230.7],[61.25,227.3],[61.50,224.0],[61.75,220.8],
+    [62.00,218.7]
   ];
 
   function yOfLat(lat) {
@@ -258,14 +270,53 @@
 
     // ---- 数据集绘制(首帧与 applyData 复用单一来源):国家着色 + 城市点 + 空态 ----
     // 注意:paths 在下方首次赋值;colorCountries 被调用时 paths 已就绪。
+    var COASTAL_PROBE_R = [0.6, 1.2, 2.0, 3.0];
     function colorCountries(cityList) {
       for (var ai = 0; ai < paths.length; ai++) paths[ai].classList.remove('has-data');
-      if (!cityList.length) return;
-      for (var pi = 0; pi < paths.length; pi++) {
-        var p = paths[pi];
-        if (typeof p.isPointInFill !== 'function') continue;
-        for (var ci = 0; ci < cityList.length; ci++) {
-          if (p.isPointInFill(new DOMPoint(cityList[ci].u, cityList[ci].v))) { p.classList.add('has-data'); break; }
+      if (!cityList || !cityList.length) return;
+
+      var points = [];
+      for (var ci = 0; ci < cityList.length; ci++) {
+        var item = cityList[ci];
+        var u = (item && typeof item.u === 'number') ? item.u : ((item && item.lat != null) ? project(item.lat, item.lng).x : null);
+        var v = (item && typeof item.v === 'number') ? item.v : ((item && item.lat != null) ? project(item.lat, item.lng).y : null);
+        if (u != null && v != null && isFinite(u) && isFinite(v)) {
+          points.push({ u: u, v: v });
+        }
+      }
+      if (!points.length) return;
+
+      for (var pi = 0; pi < points.length; pi++) {
+        var pu = points[pi].u, pv = points[pi].v;
+        var directPt = new DOMPoint(pu, pv);
+        var hit = false;
+
+        // 1. 优先精确点命中(绝大多数内陆城市直接命中)
+        for (var p1 = 0; p1 < paths.length; p1++) {
+          if (paths[p1].isPointInFill && paths[p1].isPointInFill(directPt)) {
+            paths[p1].classList.add('has-data');
+            hit = true;
+            break;
+          }
+        }
+        if (hit) continue;
+
+        // 2. 沿海港湾/海峡微距容差探测(如温哥华/悉尼/旧金山等沿海城市,底图矢量边界略有简化,点位可能落在仅 0.4px 宽的水道中)
+        for (var ri = 0; ri < COASTAL_PROBE_R.length; ri++) {
+          var r = COASTAL_PROBE_R[ri];
+          for (var a = 0; a < 8; a++) {
+            var ang = a * Math.PI / 4;
+            var probePt = new DOMPoint(pu + r * Math.cos(ang), pv + r * Math.sin(ang));
+            for (var p2 = 0; p2 < paths.length; p2++) {
+              if (paths[p2].isPointInFill && paths[p2].isPointInFill(probePt)) {
+                paths[p2].classList.add('has-data');
+                hit = true;
+                break;
+              }
+            }
+            if (hit) break;
+          }
+          if (hit) break;
         }
       }
     }
@@ -274,15 +325,20 @@
         var oldEl = dots[ri].el;
         if (oldEl && oldEl.parentNode) oldEl.parentNode.removeChild(oldEl);
       }
-      dots = cityList.map(function (d, idx) {
-        var r0 = dotRadiusFor(d.c.count); // 基准屏幕半径(px),放大按 1/s 反缩
+      dots = (cityList || []).map(function (d, idx) {
+        var c = (d && d.c) ? d.c : (d || {});
+        var count = c.count || (c.items ? c.items.length : 1);
+        var r0 = dotRadiusFor(count); // 基准屏幕半径(px),放大按 1/s 反缩
+        var tier = count >= 10 ? 't4' : (count >= 5 ? 't3' : (count >= 2 ? 't2' : 't1'));
         var circle = document.createElementNS(NS, 'circle');
         circle.setAttribute('cx', String(d.u));
         circle.setAttribute('cy', String(d.v));
-        circle.setAttribute('class', 'city-dot');
+        circle.setAttribute('class', 'city-dot city-dot--' + tier);
+        circle.setAttribute('fill', themeVar('--map-dot-' + tier, accentColor()));
+        circle.setAttribute('stroke', themeVar('--dot-stroke', '#000000'));
         circle.setAttribute('data-idx', String(idx));
         circle.setAttribute('role', 'button');
-        circle.setAttribute('aria-label', d.c.city + ' · ' + d.c.count + ' 场');
+        circle.setAttribute('aria-label', (c.city || '未知') + ' · ' + count + ' 场');
         svg.appendChild(circle);
         return { d: d, el: circle, r0: r0 };
       });
@@ -294,9 +350,264 @@
     // 圆心=成员均值、外加大标数字;圆半径/字号随 1/s 反缩、屏幕恒定;成员点隐藏,避免糊成一团。
     // 判定含尺寸 → 不会出现"两圆已重叠却各自可见"漏网;缩放变化时成员关系随之变化
     // (放大→间距超半径和 → 聚合解散),故每次 applyZoom 重算;仅成员关系变化才重建 DOM。
-    var clusterLayer = null;    // 聚合 <g> 容器(置于城市点之上)
-    var clusters = [];          // { ids:[dotIdx], cu, cv, crPx, gEl, cirEl, txtEl }
+    var clusterLayer = null;    // 聚合 <g> 容器(置于城市点之下)
+    var clusters = [];          // { ids:[dotIdx], sig:str, cu, cv, crPx, gEl, cirEl, txtEl }
     var lastClusterSig = '';
+    var prevClusterSnap = null; // 上一次稳定的聚合快照 { dotPositions, clusters }
+    var clusterAnim = null;     // 正在播放的 RAF 动画上下文
+
+    function stopClusterAnimation(fastForward) {
+      if (!clusterAnim) return;
+      if (clusterAnim.rafId) {
+        cancelAnimationFrame(clusterAnim.rafId);
+        clusterAnim.rafId = null;
+      }
+      if (fastForward && clusterAnim.cleanup) {
+        clusterAnim.cleanup();
+      }
+      clusterAnim = null;
+    }
+
+    function takeClusterSnapshot() {
+      if (!dots.length) return null;
+      var dotPositions = new Array(dots.length);
+      for (var i = 0; i < dots.length; i++) {
+        dotPositions[i] = { x: dots[i].d.u, y: dots[i].d.v, inCluster: false, clusterIdx: -1 };
+      }
+      var clusterSnaps = [];
+      for (var c = 0; c < clusters.length; c++) {
+        var cl = clusters[c];
+        clusterSnaps.push({
+          ids: cl.ids.slice(),
+          sig: cl.sig || cl.ids.slice().sort(function (x, y) { return x - y; }).join(','),
+          cu: cl.cu,
+          cv: cl.cv,
+          crPx: cl.crPx,
+          gEl: cl.gEl,
+          cirEl: cl.cirEl,
+          txtEl: cl.txtEl
+        });
+        for (var j = 0; j < cl.ids.length; j++) {
+          var id = cl.ids[j];
+          if (dotPositions[id]) {
+            dotPositions[id] = { x: cl.cu, y: cl.cv, inCluster: true, clusterIdx: c };
+          }
+        }
+      }
+      return { dotPositions: dotPositions, clusters: clusterSnaps };
+    }
+
+    function animateClusterTransition(oldSnap, newClusters) {
+      var splittingDots = [];
+      var mergingDots = [];
+      var enteringClusters = [];
+      var exitingClusters = [];
+
+      var newClusterIdsMap = {};
+      var inNewCluster = {};
+      newClusters.forEach(function (cl) {
+        newClusterIdsMap[cl.sig] = cl;
+        for (var h = 0; h < cl.ids.length; h++) inNewCluster[cl.ids[h]] = cl;
+      });
+
+      // 1. 识别退出簇与进入簇
+      var oldClusterIdsMap = {};
+      oldSnap.clusters.forEach(function (oc) {
+        oldClusterIdsMap[oc.sig] = oc;
+        if (!newClusterIdsMap[oc.sig]) {
+          // 该旧簇不再存在：作为退出簇淡出并缩小
+          var targetX = oc.cu, targetY = oc.cv;
+          for (var j = 0; j < oc.ids.length; j++) {
+            var targetCl = inNewCluster[oc.ids[j]];
+            if (targetCl) {
+              targetX = targetCl.cu;
+              targetY = targetCl.cv;
+              break;
+            }
+          }
+          oc.gEl.style.pointerEvents = 'none';
+          exitingClusters.push({
+            gEl: oc.gEl,
+            cirEl: oc.cirEl,
+            txtEl: oc.txtEl,
+            crPx: oc.crPx,
+            fromX: oc.cu,
+            fromY: oc.cv,
+            toX: targetX,
+            toY: targetY
+          });
+        }
+      });
+
+      newClusters.forEach(function (nc) {
+        if (!oldClusterIdsMap[nc.sig]) {
+          // 该新簇为新生成：由中心（或旧来源簇中心）放大淡入浮现
+          var startX = nc.cu, startY = nc.cv;
+          for (var j = 0; j < nc.ids.length; j++) {
+            var id = nc.ids[j];
+            var oldDot = oldSnap.dotPositions[id];
+            if (oldDot && oldDot.inCluster) {
+              startX = oldDot.x;
+              startY = oldDot.y;
+              break;
+            }
+          }
+          nc._isEntering = true;
+          nc.gEl.style.opacity = '0';
+          enteringClusters.push({
+            gEl: nc.gEl,
+            cl: nc,
+            fromX: startX,
+            fromY: startY,
+            toX: nc.cu,
+            toY: nc.cv
+          });
+        }
+      });
+
+      // 2. 识别滑出点（拆分：旧在簇中，新脱离出簇或位移）与滑入点（合并：旧为独立点，新进入簇）
+      for (var i = 0; i < dots.length; i++) {
+        var oldP = oldSnap.dotPositions[i];
+        if (!oldP) continue;
+        var newCl = inNewCluster[i];
+        if (oldP.inCluster && !newCl) {
+          // 原来在聚合点里，现在独立散开成为单城点：从旧簇中心滑出到单城点坐标
+          var dx0 = oldP.x - dots[i].d.u;
+          var dy0 = oldP.y - dots[i].d.v;
+          if (Math.hypot(dx0, dy0) > 0.5) {
+            showDot(i);
+            dots[i].el.setAttribute('transform', 'translate(' + dx0.toFixed(2) + ' ' + dy0.toFixed(2) + ')');
+            dots[i].el.style.opacity = '0.2';
+            splittingDots.push({ el: dots[i].el, dx0: dx0, dy0: dy0 });
+          }
+        } else if (!oldP.inCluster && newCl) {
+          // 原来是独立点，现在被合并进聚合点：从单城点坐标滑入到新簇中心
+          var dx1 = newCl.cu - dots[i].d.u;
+          var dy1 = newCl.cv - dots[i].d.v;
+          if (Math.hypot(dx1, dy1) > 0.5) {
+            showDot(i);
+            dots[i].el.setAttribute('transform', 'translate(0 0)');
+            dots[i].el.style.opacity = '1';
+            mergingDots.push({ el: dots[i].el, idx: i, dx1: dx1, dy1: dy1 });
+          }
+        }
+      }
+
+      // 移除旧快照中完全相同的持久簇 DOM（新 DOM 就地承接，避免双份）
+      oldSnap.clusters.forEach(function (oc) {
+        if (newClusterIdsMap[oc.sig]) {
+          if (oc.gEl && oc.gEl.parentNode) oc.gEl.parentNode.removeChild(oc.gEl);
+        }
+      });
+
+      // 如果没有任何需要动画的项，直接静态收尾
+      if (!splittingDots.length && !mergingDots.length && !enteringClusters.length && !exitingClusters.length) {
+        exitingClusters.forEach(function (xc) {
+          if (xc.gEl && xc.gEl.parentNode) xc.gEl.parentNode.removeChild(xc.gEl);
+        });
+        for (var i = 0; i < dots.length; i++) {
+          if (inNewCluster[i]) hideDot(i);
+          else showDot(i);
+        }
+        return;
+      }
+
+      var DURATION = 280; // ms
+      var startTime = performance.now();
+
+      function cleanup() {
+        // 移除退出簇 DOM
+        exitingClusters.forEach(function (xc) {
+          if (xc.gEl && xc.gEl.parentNode) xc.gEl.parentNode.removeChild(xc.gEl);
+        });
+        // 归位滑出点
+        splittingDots.forEach(function (sd) {
+          sd.el.removeAttribute('transform');
+          sd.el.style.opacity = '';
+        });
+        // 归位并隐藏合并点
+        mergingDots.forEach(function (md) {
+          md.el.removeAttribute('transform');
+          md.el.style.opacity = '';
+          hideDot(md.idx);
+        });
+        // 归位进入簇
+        enteringClusters.forEach(function (ec) {
+          ec.cl._isEntering = false;
+          ec.gEl.setAttribute('transform', 'translate(' + ec.toX.toFixed(2) + ' ' + ec.toY.toFixed(2) + ')');
+          ec.gEl.style.opacity = '';
+        });
+        // 状态终态对齐
+        for (var i = 0; i < dots.length; i++) {
+          if (inNewCluster[i]) hideDot(i);
+          else showDot(i);
+        }
+      }
+
+      clusterAnim = {
+        exitingClusters: exitingClusters,
+        cleanup: cleanup,
+        rafId: null
+      };
+
+      function step(now) {
+        var elapsed = now - startTime;
+        var t = Math.min(elapsed / DURATION, 1);
+        // easeOutCubic: 1 - (1 - t)^3 物理级顺滑缓动
+        var ease = 1 - Math.pow(1 - t, 3);
+
+        // 1. 滑出点（从簇中心滑向独立点位置）
+        for (var si = 0; si < splittingDots.length; si++) {
+          var sd = splittingDots[si];
+          var cdx = sd.dx0 * (1 - ease);
+          var cdy = sd.dy0 * (1 - ease);
+          var cop = 0.2 + 0.8 * ease;
+          sd.el.setAttribute('transform', 'translate(' + cdx.toFixed(2) + ' ' + cdy.toFixed(2) + ')');
+          sd.el.style.opacity = cop.toFixed(3);
+        }
+
+        // 2. 滑入点（从独立点位置滑入新簇中心）
+        for (var mi = 0; mi < mergingDots.length; mi++) {
+          var md = mergingDots[mi];
+          var cdx = md.dx1 * ease;
+          var cdy = md.dy1 * ease;
+          var cop = Math.max(0, 1 - ease);
+          md.el.setAttribute('transform', 'translate(' + cdx.toFixed(2) + ' ' + cdy.toFixed(2) + ')');
+          md.el.style.opacity = cop.toFixed(3);
+        }
+
+        // 3. 进入簇（由小变大、淡入浮现）
+        for (var ei = 0; ei < enteringClusters.length; ei++) {
+          var ec = enteringClusters[ei];
+          var cx = ec.fromX + (ec.toX - ec.fromX) * ease;
+          var cy = ec.fromY + (ec.toY - ec.fromY) * ease;
+          var csc = 0.35 + 0.65 * ease;
+          var cop = ease;
+          ec.gEl.setAttribute('transform', 'translate(' + cx.toFixed(2) + ' ' + cy.toFixed(2) + ') scale(' + csc.toFixed(3) + ')');
+          ec.gEl.style.opacity = cop.toFixed(3);
+        }
+
+        // 4. 退出簇（由大变小、淡出销毁）
+        for (var xi = 0; xi < exitingClusters.length; xi++) {
+          var xc = exitingClusters[xi];
+          var cx = xc.fromX + (xc.toX - xc.fromX) * ease;
+          var cy = xc.fromY + (xc.toY - xc.fromY) * ease;
+          var csc = Math.max(0.1, 1 - 0.7 * ease);
+          var cop = Math.max(0, 1 - ease);
+          xc.gEl.setAttribute('transform', 'translate(' + cx.toFixed(2) + ' ' + cy.toFixed(2) + ') scale(' + csc.toFixed(3) + ')');
+          xc.gEl.style.opacity = cop.toFixed(3);
+        }
+
+        if (t < 1) {
+          clusterAnim.rafId = requestAnimationFrame(step);
+        } else {
+          cleanup();
+          clusterAnim = null;
+        }
+      }
+
+      clusterAnim.rafId = requestAnimationFrame(step);
+    }
 
     function clusterDistPx(a, b, sc) {
       return Math.hypot((dots[a].d.u - dots[b].d.u) * sc, (dots[a].d.v - dots[b].d.v) * sc);
@@ -325,14 +636,14 @@
       return groups;
     }
     function clusterRadiusPx(count) {
-      return Math.max(10, Math.min(6 + 2.1 * Math.sqrt(count), 16));
+      return Math.max(9, Math.min(6.5 + 1.4 * Math.sqrt(Math.max(1, count)), 15));
     }
     function clusterSig(groups) {
       return groups.map(function (g) { return g.slice().sort(function (x, y) { return x - y; }).join(','); }).sort().join(';');
     }
     function showDot(i) { dots[i].el.style.display = ''; }
     function hideDot(i) { dots[i].el.style.display = 'none'; }
-    /** 重算聚合;成员关系变化则重建 DOM,并每帧按 s 更新半径/字号/线宽 */
+    /** 重算聚合;成员关系变化则平滑动画过渡重建 DOM,并每帧按 s 更新半径/字号/线宽 */
     function updateClusters() {
       if (!dots.length) return;
       var s = zoom.scale;
@@ -341,47 +652,102 @@
       var groups = groupCities(sc);
       var sig = clusterSig(groups);
       if (sig !== lastClusterSig) {
+        var oldSnap = prevClusterSnap;
         lastClusterSig = sig;
-        // 恢复全部点可见,再按新成员关系隐藏
-        for (var i = 0; i < dots.length; i++) showDot(i);
-        if (!clusterLayer) { clusterLayer = document.createElementNS(NS, 'g'); clusterLayer.setAttribute('class', 'city-clusters'); }
-        while (clusterLayer.firstChild) clusterLayer.removeChild(clusterLayer.firstChild);
-        clusters = [];
+
+        // 如果之前有正在播放的动画，先立即快进结算并清理
+        stopClusterAnimation(true);
+
+        if (!clusterLayer) {
+          clusterLayer = document.createElementNS(NS, 'g');
+          clusterLayer.setAttribute('class', 'city-clusters');
+        }
+
+        var newClusters = [];
+        var newClusterIdsMap = {};
         groups.forEach(function (g) {
           var cu = 0, cv = 0;
-          for (var gi = 0; gi < g.length; gi++) { cu += dots[g[gi]].d.u; cv += dots[g[gi]].d.v; }
+          var totalCount = 0;
+          for (var gi = 0; gi < g.length; gi++) {
+            var dot = dots[g[gi]];
+            cu += dot.d.u; cv += dot.d.v;
+            var cObj = (dot.d && dot.d.c) ? dot.d.c : (dot.d || {});
+            totalCount += (cObj.count || (cObj.items ? cObj.items.length : 1));
+          }
           cu /= g.length; cv /= g.length;
           var gg = document.createElementNS(NS, 'g');
+          var cTier = totalCount >= 10 ? 't4' : (totalCount >= 5 ? 't3' : 't2');
+          var cls = 'cluster--' + cTier;
           // 超阈值簇标 is-mute:淡化 + 去手型 + 去 hover,别长着「可点」的样子。
           // 真闸在 pickCluster(JS 侧几何命中排除),这里只是让视觉跟上行为(2026-09-15)。
-          if (g.length > CLUSTER_PICK_MAX) gg.setAttribute('class', 'is-mute');
+          if (g.length > CLUSTER_PICK_MAX) cls += ' is-mute';
+          gg.setAttribute('class', cls);
           var cir = document.createElementNS(NS, 'circle');
           var txt = document.createElementNS(NS, 'text');
           // 内联 fill/对齐兜底(旧 CSS 无 .city-clusters 时也不退成底图米灰、不散位);
           // CSS 加载后同值覆盖,无副作用
-          cir.setAttribute('fill', accentColor());
-          cir.setAttribute('stroke', themeVar('--dot-stroke', 'rgba(20,22,29,0.90)'));
+          cir.setAttribute('fill', themeVar('--map-dot-' + cTier, accentColor()));
+          cir.setAttribute('stroke', themeVar('--dot-stroke', '#000000'));
           txt.setAttribute('fill', themeVar('--on-accent', '#14161d'));
           txt.setAttribute('text-anchor', 'middle');
           txt.setAttribute('dominant-baseline', 'central');
           txt.setAttribute('font-weight', '700');
-          txt.textContent = String(g.length);
+          txt.textContent = String(totalCount);
           gg.appendChild(cir); gg.appendChild(txt);
           clusterLayer.appendChild(gg);
-          clusters.push({ ids: g, cu: cu, cv: cv, crPx: clusterRadiusPx(g.length), gEl: gg, cirEl: cir, txtEl: txt });
-          for (var h = 0; h < g.length; h++) hideDot(g[h]);
+          var gSig = g.slice().sort(function (x, y) { return x - y; }).join(',');
+          newClusterIdsMap[gSig] = true;
+          newClusters.push({
+            ids: g,
+            sig: gSig,
+            cu: cu,
+            cv: cv,
+            totalCount: totalCount,
+            crPx: clusterRadiusPx(totalCount),
+            gEl: gg,
+            cirEl: cir,
+            txtEl: txt
+          });
         });
+
+        clusters = newClusters;
+
         // 徽章置于城市点之下:拆出的近邻点画在徽章上、不被盖住(命中先点后徽章)
         if (dots.length) svg.insertBefore(clusterLayer, dots[0].el);
         else svg.appendChild(clusterLayer);
+
+        // 如果是首次渲染、或旧快照与当前点数量不匹配，直接静态应用
+        if (!oldSnap || !oldSnap.dotPositions || oldSnap.dotPositions.length !== dots.length) {
+          while (clusterLayer.firstChild) clusterLayer.removeChild(clusterLayer.firstChild);
+          newClusters.forEach(function (cl) { clusterLayer.appendChild(cl.gEl); });
+          for (var i = 0; i < dots.length; i++) showDot(i);
+          clusters.forEach(function (cl) {
+            for (var h = 0; h < cl.ids.length; h++) hideDot(cl.ids[h]);
+          });
+          prevClusterSnap = takeClusterSnapshot();
+        } else {
+          // 存在旧快照：启动丝滑的平移合并/滑出动画！
+          animateClusterTransition(oldSnap, newClusters);
+          prevClusterSnap = takeClusterSnapshot();
+        }
       }
       // 每帧:半径/数字/描边 随 1/s 反缩(屏幕恒定)
       for (var c = 0; c < clusters.length; c++) {
         var cl = clusters[c];
-        cl.gEl.setAttribute('transform', 'translate(' + cl.cu.toFixed(2) + ' ' + cl.cv.toFixed(2) + ')');
+        if (!cl._isEntering) {
+          cl.gEl.setAttribute('transform', 'translate(' + cl.cu.toFixed(2) + ' ' + cl.cv.toFixed(2) + ')');
+        }
         cl.cirEl.setAttribute('r', String(cl.crPx / k / s));
         cl.cirEl.setAttribute('stroke-width', String(DOT_STROKE / s));
         cl.txtEl.setAttribute('font-size', String(CLUSTER_FS / k / s));
+      }
+      if (clusterAnim && clusterAnim.exitingClusters) {
+        for (var x = 0; x < clusterAnim.exitingClusters.length; x++) {
+          var xc = clusterAnim.exitingClusters[x];
+          xc.cirEl.setAttribute('r', String(xc.crPx / k / s));
+          xc.cirEl.setAttribute('stroke-width', String(DOT_STROKE / s));
+          xc.txtEl.setAttribute('font-size', String(CLUSTER_FS / k / s));
+        }
       }
     }
     function clusterLocalPx(c) {
@@ -391,10 +757,18 @@
     }
     /** 清空聚合层(数据集更换时调用),并恢复全部点可见 */
     function resetClusters() {
+      stopClusterAnimation(true);
       lastClusterSig = '';
+      prevClusterSnap = null;
       clusters = [];
       if (clusterLayer) { while (clusterLayer.firstChild) clusterLayer.removeChild(clusterLayer.firstChild); }
-      for (var i = 0; i < dots.length; i++) showDot(i);
+      for (var i = 0; i < dots.length; i++) {
+        if (dots[i] && dots[i].el) {
+          dots[i].el.removeAttribute('transform');
+          dots[i].el.style.opacity = '';
+        }
+        showDot(i);
+      }
     }
     /** 命中聚合点(局部坐标):取命中区内最近的一簇;返回集群下标或 -1。
      *  移动端触摸状态下放大容差(16px),避免手指按偏无法命中。 */
@@ -431,7 +805,29 @@
     }
     /** 换数据集(第二次起的 render 调用):不动 svg 结构/省界/事件/缩放 */
     function applyData(cityList) {
-      cities = cityList;
+      if (!cityList) cityList = [];
+      // 容错与统一归一化：支持传入原始城市对象 [{ city, lat, lng, count, items }]
+      // 还是预投影结构 [{ c: { city, lat, lng... }, u: 123, v: 456 }]，统一标准化为 { c, u, v }
+      cities = cityList.map(function (item) {
+        if (!item) return null;
+        if (item.c && typeof item.u === 'number' && typeof item.v === 'number') {
+          return item;
+        }
+        var c = item.c || item;
+        if (c.lat == null || c.lng == null) return null;
+        var p = project(c.lat, c.lng);
+        return { c: c, u: p.x, v: p.y };
+      }).filter(function (d) { return d && isFinite(d.u) && isFinite(d.v); });
+
+      if (currentMode === 'odyssey') {
+        buildDots(cities);
+        for (var i = 0; i < dots.length; i++) hideDot(i);
+        if (clusterLayer) {
+          clusterLayer.setAttribute('hidden', '');
+          clusterLayer.style.display = 'none';
+        }
+        return;
+      }
       colorCountries(cities);
       buildDots(cities);
       updateDots(zoom.scale);          // 新点按当前缩放设 r / 描边
@@ -440,6 +836,1028 @@
       syncEmpty(cities.length === 0);
       closePicker();
       hideTip();
+    }
+
+    // ---- 巡演足迹轨迹图层 (Odyssey Layer) ----
+    var odysseyLayer = document.createElementNS(NS, 'g');
+    odysseyLayer.setAttribute('class', 'odyssey-layer');
+    odysseyLayer.setAttribute('hidden', '');
+    svg.appendChild(odysseyLayer);
+
+    var currentMode = 'distribution';
+    var odysseyStations = [];
+    var currentSingerInfo = null;
+    var lastOdysseyStats = null;
+
+    function getArcControlPoint(u1, v1, u2, v2) {
+      var dx = u2 - u1;
+      var dy = v2 - v1;
+      var dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < 4) return { cx: (u1 + u2) / 2, cy: (v1 + v2) / 2, dist: dist };
+
+      var mx = (u1 + u2) / 2;
+      var my = (v1 + v2) / 2;
+      var nx = -dy / dist;
+      var ny = dx / dist;
+      if (ny > 0) { nx = -nx; ny = -ny; }
+
+      var arcHeight = Math.min(65, Math.max(2, dist * 0.22));
+      var cx = mx + nx * arcHeight;
+      var cy = my + ny * arcHeight;
+      return { cx: cx, cy: cy, dist: dist };
+    }
+
+    function calculateArcPath(u1, v1, u2, v2) {
+      var dx = u2 - u1;
+      var dy = v2 - v1;
+      var dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < 4) return '';
+
+      var ctrl = getArcControlPoint(u1, v1, u2, v2);
+      return 'M ' + u1.toFixed(2) + ' ' + v1.toFixed(2) +
+             ' Q ' + ctrl.cx.toFixed(2) + ' ' + ctrl.cy.toFixed(2) +
+             ' ' + u2.toFixed(2) + ' ' + v2.toFixed(2);
+    }
+
+    function easeInOutQuad(t) {
+      return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+    }
+
+    function getCityAllOdysseyItems(cityName) {
+      if (!cityName) return [];
+      var all = [];
+      var seenIds = new Set();
+      for (var i = 0; i < odysseyStations.length; i++) {
+        var ost = odysseyStations[i];
+        if (ost.city === cityName && ost.items && ost.items.length) {
+          for (var j = 0; j < ost.items.length; j++) {
+            var it = ost.items[j];
+            var id = it.id || (it.date + '_' + (it.title || '') + '_' + it.city);
+            if (!seenIds.has(id)) {
+              seenIds.add(id);
+              all.push(it);
+            }
+          }
+        }
+      }
+      all.sort(function (a, b) {
+        var da = a.date || (a.year ? (a.year + '-01-01') : '');
+        var db = b.date || (b.year ? (b.year + '-01-01') : '');
+        return da.localeCompare(db);
+      });
+      return all;
+    }
+
+    var lastOdysseyTrigger = 0;
+    function triggerOdysseyStation(station) {
+      if (!station) return;
+      var now = Date.now();
+      if (now - lastOdysseyTrigger < 300) return;
+      lastOdysseyTrigger = now;
+
+      // 无论正在移动还是处于何处，点击某站点即让歌手准确定位并停驻在这一站
+      var targetHop = -1;
+      if (typeof station.stationIndex === 'number' && station.stationIndex >= 0 && station.stationIndex < odysseyStations.length) {
+        targetHop = station.stationIndex;
+      } else if (station.city) {
+        for (var s = 0; s < odysseyStations.length; s++) {
+          if (odysseyStations[s].city === station.city) {
+            targetHop = s;
+            break;
+          }
+        }
+      }
+
+      if (targetHop >= 0) {
+        jumpToStation(targetHop);
+      } else {
+        pauseTraveler();
+      }
+
+      var allItems = getCityAllOdysseyItems(station.city);
+      if (!allItems.length && station.items) allItems = station.items;
+      if (conf.onCityClick) conf.onCityClick({
+        city: station.city,
+        items: allItems,
+        count: allItems.length
+      });
+    }
+
+    // =========================================================================
+    // 巡演逐站漫游行进引擎
+    // =========================================================================
+    var travelerBaseTracksContainer = null;
+    var travelerTraversedContainer = null;
+    var travelerBaseTrackEls = [];
+    var travelerTraversedEls = [];
+    var travelerStationsContainer = null;
+    var travelerArcEl = null;
+    var travelerEl = null;
+    var travelerRingEl = null;
+    var travelerBgEl = null;
+    var travelerFallbackTxt = null;
+    var travelerImgEl = null;
+    var travelerClipCir = null;
+    var travelerStationEls = [];
+    var travelerCityElMap = {};
+    var odysseyPlayerCollapsed = !!window._odysseyPlayerCollapsed;
+    var playerEl = null;
+    var toggleEl = null;
+
+    var travelerState = {
+      running: false,
+      paused: false,
+      pausedByModal: false,
+      completed: false,
+      currentHop: 0,
+      phase: 'idle', // 'travel' | 'pause' | 'end' | 'station-stay'
+      phaseStartTime: 0,
+      phaseDuration: 0,
+      elapsedBeforePause: 0,
+      phaseCallback: null,
+      rafId: null
+    };
+
+    function stopTravelerAnimation() {
+      travelerState.running = false;
+      travelerState.paused = false;
+      travelerState.pausedByModal = false;
+      travelerState.completed = false;
+      if (odysseyLayer) {
+        odysseyLayer.classList.remove('is-completed');
+      }
+      if (travelerState.rafId) {
+        cancelAnimationFrame(travelerState.rafId);
+        travelerState.rafId = null;
+      }
+      if (travelerArcEl) {
+        travelerArcEl.setAttribute('d', '');
+        travelerArcEl.style.display = 'none';
+      }
+      for (var t = 0; t < travelerTraversedEls.length; t++) {
+        if (travelerTraversedEls[t]) travelerTraversedEls[t].style.display = 'none';
+      }
+    }
+
+    function renderOdysseyTraveler() {
+      stopTravelerAnimation();
+      while (odysseyLayer.firstChild) odysseyLayer.removeChild(odysseyLayer.firstChild);
+      travelerStationEls = [];
+      travelerCityElMap = {};
+      travelerBaseTrackEls = [];
+      travelerTraversedEls = [];
+
+      if (!odysseyStations.length) return;
+
+      // 1. 底轨容器：用低透明度深色线预先画出全程所有航段，呈现巡演全景底图
+      travelerBaseTracksContainer = document.createElementNS(NS, 'g');
+      travelerBaseTracksContainer.setAttribute('class', 'odyssey-base-tracks');
+      odysseyLayer.appendChild(travelerBaseTracksContainer);
+
+      // 2. 已走过航线容器：随着歌手到访，逐段点亮
+      travelerTraversedContainer = document.createElementNS(NS, 'g');
+      travelerTraversedContainer.setAttribute('class', 'odyssey-traversed-tracks');
+      odysseyLayer.appendChild(travelerTraversedContainer);
+
+      // 预先为每一段跨城飞行创建底轨和已走航线 path
+      for (var h = 0; h < odysseyStations.length - 1; h++) {
+        var hFrom = odysseyStations[h];
+        var hTo = odysseyStations[h + 1];
+        if (hFrom.city && hTo.city && hFrom.city === hTo.city) {
+          travelerBaseTrackEls.push(null);
+          travelerTraversedEls.push(null);
+          continue;
+        }
+
+        var dPath = calculateArcPath(hFrom.u, hFrom.v, hTo.u, hTo.v);
+
+        // 底轨（透明度较低的深色虚线）
+        var baseP = document.createElementNS(NS, 'path');
+        baseP.setAttribute('class', 'odyssey-base-track');
+        baseP.setAttribute('fill', 'none');
+        baseP.setAttribute('d', dPath);
+        baseP.setAttribute('data-hop', String(h));
+        travelerBaseTracksContainer.appendChild(baseP);
+        travelerBaseTrackEls.push(baseP);
+
+        // 已走轨迹（歌手走过时呈现；漫游结束时全线集中展现）
+        var travP = document.createElementNS(NS, 'path');
+        travP.setAttribute('class', 'odyssey-traversed-arc');
+        travP.setAttribute('fill', 'none');
+        travP.setAttribute('d', dPath);
+        travP.setAttribute('data-hop', String(h));
+        travP.style.display = 'none';
+        travP.setAttribute('role', 'button');
+        travP.setAttribute('aria-label', '第 ' + hFrom.stationIndex + ' 站至第 ' + hTo.stationIndex + ' 站航线');
+        travP.addEventListener('click', function (e) {
+          if (e && e.stopPropagation) e.stopPropagation();
+          toggleTravelerPause();
+        });
+        travelerTraversedContainer.appendChild(travP);
+        travelerTraversedEls.push(travP);
+      }
+
+      // 3. 当前单条活动飞线 (一次只显示一个线，高亮流动，支持点击暂停)
+      travelerArcEl = document.createElementNS(NS, 'path');
+      travelerArcEl.setAttribute('class', 'odyssey-traveler-arc');
+      travelerArcEl.setAttribute('fill', 'none');
+      travelerArcEl.setAttribute('role', 'button');
+      travelerArcEl.setAttribute('aria-label', '巡演当前飞行航线（点击暂停或继续）');
+      travelerArcEl.style.display = 'none';
+      travelerArcEl.addEventListener('click', function (e) {
+        if (e && e.stopPropagation) e.stopPropagation();
+        toggleTravelerPause();
+      });
+      odysseyLayer.appendChild(travelerArcEl);
+
+      // 4. 全程各站节点容器(预先完整呈现各站，明确目的地，消除迷茫感)
+      travelerStationsContainer = document.createElementNS(NS, 'g');
+      travelerStationsContainer.setAttribute('class', 'odyssey-traveler__stations');
+      odysseyLayer.appendChild(travelerStationsContainer);
+
+      // 3. 统计各唯一城市并预先绘制节点(使行程全貌与目标站一目了然)
+      var uniqueCitiesMap = {};
+      var uniqueCitiesList = [];
+      for (var k = 0; k < odysseyStations.length; k++) {
+        var ost = odysseyStations[k];
+        var kKey = ost.city || (ost.u.toFixed(2) + ',' + ost.v.toFixed(2));
+        if (!uniqueCitiesMap[kKey]) {
+          var uObj = {
+            cityKey: kKey,
+            city: ost.city,
+            lat: ost.lat,
+            lng: ost.lng,
+            u: ost.u,
+            v: ost.v,
+            firstIndex: ost.stationIndex,
+            firstStation: ost,
+            allIndices: [ost.stationIndex],
+            allItems: [].concat(ost.items || [])
+          };
+          uniqueCitiesMap[kKey] = uObj;
+          uniqueCitiesList.push(uObj);
+        } else {
+          uniqueCitiesMap[kKey].allIndices.push(ost.stationIndex);
+          if (ost.items && ost.items.length) {
+            uniqueCitiesMap[kKey].allItems = uniqueCitiesMap[kKey].allItems.concat(ost.items);
+          }
+        }
+      }
+
+      for (var ci = 0; ci < uniqueCitiesList.length; ci++) {
+        var uCity = uniqueCitiesList[ci];
+        var g = document.createElementNS(NS, 'g');
+        g.setAttribute('class', 'odyssey-station is-upcoming');
+        g.setAttribute('transform', 'translate(' + uCity.u.toFixed(2) + ' ' + uCity.v.toFixed(2) + ')');
+        g.setAttribute('data-citykey', uCity.cityKey);
+        g.setAttribute('data-city', uCity.city);
+        g.setAttribute('data-idx', String(uCity.firstStation ? odysseyStations.indexOf(uCity.firstStation) : 0));
+        g.setAttribute('role', 'button');
+        g.setAttribute('aria-label', uCity.city + ' · 第 ' + uCity.allIndices.join('、') + ' 站');
+
+        // 目的地波纹光圈(当前航程终点站动态激发)
+        var beaconCir = document.createElementNS(NS, 'circle');
+        beaconCir.setAttribute('class', 'odyssey-station__beacon');
+        beaconCir.setAttribute('cx', '0');
+        beaconCir.setAttribute('cy', '0');
+        beaconCir.setAttribute('r', '9');
+        g.appendChild(beaconCir);
+
+        var cir = document.createElementNS(NS, 'circle');
+        cir.setAttribute('class', 'odyssey-station__circle');
+        cir.setAttribute('cx', '0');
+        cir.setAttribute('cy', '0');
+        cir.setAttribute('r', '9');
+        g.appendChild(cir);
+
+        var txt = document.createElementNS(NS, 'text');
+        txt.setAttribute('class', 'odyssey-station__num');
+        txt.setAttribute('x', '0');
+        txt.setAttribute('y', '0');
+        txt.textContent = String(uCity.firstIndex);
+        g.appendChild(txt);
+
+        // 目的地悬浮提示标签(如 "前往: 上海")
+        var tagTxt = document.createElementNS(NS, 'text');
+        tagTxt.setAttribute('class', 'odyssey-station__target-tag');
+        tagTxt.setAttribute('x', '0');
+        tagTxt.setAttribute('y', '-14');
+        tagTxt.textContent = uCity.city;
+        tagTxt.style.display = 'none';
+        g.appendChild(tagTxt);
+
+        (function (cityData) {
+          function onTrigger(e) {
+            if (e && e.stopPropagation) e.stopPropagation();
+            triggerOdysseyStation({
+              city: cityData.city,
+              items: cityData.allItems,
+              count: cityData.allItems.length
+            });
+          }
+          g.addEventListener('click', onTrigger);
+          g.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onTrigger(e); }
+          });
+        })(uCity);
+
+        travelerStationsContainer.appendChild(g);
+
+        var stObj = {
+          g: g,
+          cirEl: cir,
+          beaconEl: beaconCir,
+          numEl: txt,
+          tagEl: tagTxt,
+          uCity: uCity
+        };
+        travelerStationEls.push(stObj);
+        travelerCityElMap[uCity.cityKey] = stObj;
+      }
+
+      // 4. 歌手漫游头像组 (支持点击暂停/继续)
+      travelerEl = document.createElementNS(NS, 'g');
+      travelerEl.setAttribute('class', 'odyssey-traveler');
+      travelerEl.setAttribute('role', 'button');
+      travelerEl.setAttribute('aria-label', '歌手头像（点击暂停或继续漫游）');
+      travelerEl.addEventListener('click', function (e) {
+        if (e && e.stopPropagation) e.stopPropagation();
+        toggleTravelerPause();
+      });
+
+      var defs = document.createElementNS(NS, 'defs');
+      var clipId = 'traveler-avatar-clip-' + Date.now();
+      var clipPath = document.createElementNS(NS, 'clipPath');
+      clipPath.id = clipId;
+      travelerClipCir = document.createElementNS(NS, 'circle');
+      travelerClipCir.setAttribute('cx', '0');
+      travelerClipCir.setAttribute('cy', '0');
+      travelerClipCir.setAttribute('r', '14');
+      clipPath.appendChild(travelerClipCir);
+      defs.appendChild(clipPath);
+      travelerEl.appendChild(defs);
+
+      travelerRingEl = document.createElementNS(NS, 'circle');
+      travelerRingEl.setAttribute('class', 'odyssey-traveler__ring');
+      travelerRingEl.setAttribute('cx', '0');
+      travelerRingEl.setAttribute('cy', '0');
+      travelerRingEl.setAttribute('r', '14');
+      travelerEl.appendChild(travelerRingEl);
+
+      travelerBgEl = document.createElementNS(NS, 'circle');
+      travelerBgEl.setAttribute('class', 'odyssey-traveler__bg');
+      travelerBgEl.setAttribute('cx', '0');
+      travelerBgEl.setAttribute('cy', '0');
+      travelerBgEl.setAttribute('r', '13.5');
+      travelerEl.appendChild(travelerBgEl);
+
+      travelerFallbackTxt = document.createElementNS(NS, 'text');
+      travelerFallbackTxt.setAttribute('class', 'odyssey-traveler__fallback');
+      travelerFallbackTxt.setAttribute('x', '0');
+      travelerFallbackTxt.setAttribute('y', '0');
+      var initialChar = (currentSingerInfo && (currentSingerInfo.name_zh || currentSingerInfo.name_en)) ?
+                        (currentSingerInfo.name_zh || currentSingerInfo.name_en).charAt(0) : '★';
+      travelerFallbackTxt.textContent = initialChar;
+      travelerEl.appendChild(travelerFallbackTxt);
+
+      travelerImgEl = document.createElementNS(NS, 'image');
+      travelerImgEl.setAttribute('class', 'odyssey-traveler__avatar');
+      travelerImgEl.setAttribute('x', '-14');
+      travelerImgEl.setAttribute('y', '-14');
+      travelerImgEl.setAttribute('width', '28');
+      travelerImgEl.setAttribute('height', '28');
+      travelerImgEl.setAttribute('clip-path', 'url(#' + clipId + ')');
+      travelerImgEl.setAttribute('preserveAspectRatio', 'xMidYMid slice');
+
+      var portraitSrc = (currentSingerInfo && currentSingerInfo.portrait) ?
+                        ((window.Auth && window.Auth.avatarSrc) ? window.Auth.avatarSrc(currentSingerInfo.portrait) : currentSingerInfo.portrait) : '';
+      if (portraitSrc) {
+        travelerImgEl.setAttribute('href', portraitSrc);
+        travelerImgEl.addEventListener('error', function () {
+          travelerImgEl.style.display = 'none';
+        });
+      } else {
+        travelerImgEl.style.display = 'none';
+      }
+      travelerEl.appendChild(travelerImgEl);
+
+      odysseyLayer.appendChild(travelerEl);
+    }
+
+    function syncTravelerHopVisuals(hopIndex, isArrived) {
+      if (!odysseyStations.length) return;
+      var currentSt = odysseyStations[hopIndex];
+      var nextSt = (hopIndex < odysseyStations.length - 1) ? odysseyStations[hopIndex + 1] : null;
+
+      var visitedKeys = new Set();
+      for (var v = 0; v <= hopIndex; v++) {
+        var ost = odysseyStations[v];
+        visitedKeys.add(ost.city || (ost.u.toFixed(2) + ',' + ost.v.toFixed(2)));
+      }
+
+      var targetKey = (!isArrived && nextSt) ? (nextSt.city || (nextSt.u.toFixed(2) + ',' + nextSt.v.toFixed(2))) : null;
+
+      for (var i = 0; i < travelerStationEls.length; i++) {
+        var elObj = travelerStationEls[i];
+        var cKey = elObj.uCity.cityKey;
+
+        if (targetKey && cKey === targetKey) {
+          // 当前目的地站点：激发波纹光圈，显眼提示目的地城市
+          elObj.g.className.baseVal = 'odyssey-station is-target';
+          elObj.numEl.textContent = String(nextSt.stationIndex);
+          elObj.tagEl.textContent = '前往: ' + nextSt.city;
+          elObj.tagEl.style.display = '';
+        } else if (visitedKeys.has(cKey)) {
+          // 已到访站点
+          elObj.g.className.baseVal = 'odyssey-station is-visited';
+          elObj.tagEl.style.display = 'none';
+          for (var rev = hopIndex; rev >= 0; rev--) {
+            var rKey = odysseyStations[rev].city || (odysseyStations[rev].u.toFixed(2) + ',' + odysseyStations[rev].v.toFixed(2));
+            if (rKey === cKey) {
+              elObj.numEl.textContent = String(odysseyStations[rev].stationIndex);
+              break;
+            }
+          }
+        } else {
+          // 待到访站点 (预先呈现，一目了然)
+          elObj.g.className.baseVal = 'odyssey-station is-upcoming';
+          elObj.numEl.textContent = String(elObj.uCity.firstIndex);
+          elObj.tagEl.style.display = 'none';
+        }
+      }
+    }
+
+    function enterTravelerPhase(phase, duration, callback) {
+      travelerState.phase = phase;
+      travelerState.phaseDuration = duration;
+      travelerState.elapsedBeforePause = 0;
+      travelerState.phaseStartTime = performance.now();
+      travelerState.phaseCallback = callback;
+
+      if (travelerState.rafId) cancelAnimationFrame(travelerState.rafId);
+      travelerState.rafId = requestAnimationFrame(travelerTick);
+    }
+
+    function startHop(hopIndex) {
+      if (!travelerState.running) return;
+      if (hopIndex >= odysseyStations.length - 1) {
+        var finalSt = odysseyStations[odysseyStations.length - 1];
+        if (hopIndex > 0 && travelerTraversedEls[hopIndex - 1]) {
+          travelerTraversedEls[hopIndex - 1].style.display = '';
+        }
+        syncTravelerHopVisuals(odysseyStations.length - 1, true);
+
+        // 漫游完成：全线集中展现，完全停止不再自播
+        travelerState.completed = true;
+        travelerState.running = false;
+        travelerState.paused = true;
+        travelerState.currentHop = odysseyStations.length - 1;
+        if (travelerState.rafId) {
+          cancelAnimationFrame(travelerState.rafId);
+          travelerState.rafId = null;
+        }
+        if (travelerArcEl) {
+          travelerArcEl.style.display = 'none';
+        }
+        if (odysseyLayer) odysseyLayer.classList.add('is-completed');
+        for (var tr = 0; tr < travelerTraversedEls.length; tr++) {
+          if (travelerTraversedEls[tr]) travelerTraversedEls[tr].style.display = '';
+        }
+        if (travelerEl && finalSt) {
+          travelerEl.setAttribute('transform', 'translate(' + finalSt.u.toFixed(2) + ' ' + finalSt.v.toFixed(2) + ')');
+        }
+
+        updatePlayPauseBtnUI();
+        updateTravelerStatus('全 ' + odysseyStations.length + ' 站漫游完毕');
+        return;
+      }
+
+      travelerState.currentHop = hopIndex;
+      var sFrom = odysseyStations[hopIndex];
+      var sTo = odysseyStations[hopIndex + 1];
+
+      // 同城演出(城市相同)：无飞线，原地驻留并更新站序
+      if (sFrom.city && sTo.city && sFrom.city === sTo.city) {
+        if (travelerArcEl) travelerArcEl.style.display = 'none';
+        syncTravelerHopVisuals(hopIndex + 1, false);
+        updateTravelerStatus((sTo.stationIndex) + '/' + odysseyStations.length + ' 站 · ' + sTo.city);
+        enterTravelerPhase('pause', 650, function () {
+          startHop(hopIndex + 1);
+        });
+        return;
+      }
+
+      // 异地飞行：画一条清晰贝塞尔飞线，连向清晰点亮的目的地
+      var d = calculateArcPath(sFrom.u, sFrom.v, sTo.u, sTo.v);
+      var ctrl = getArcControlPoint(sFrom.u, sFrom.v, sTo.u, sTo.v);
+
+      if (travelerArcEl) {
+        travelerArcEl.setAttribute('d', d);
+        travelerArcEl.style.display = '';
+      }
+
+      syncTravelerHopVisuals(hopIndex, false);
+
+      var dist = ctrl ? ctrl.dist : Math.hypot(sTo.u - sFrom.u, sTo.v - sFrom.v);
+      var duration = Math.min(2200, Math.max(900, dist * 6.5));
+
+      updateTravelerStatus((sTo.stationIndex) + '/' + odysseyStations.length + ' 站 · ' + sTo.city);
+
+      enterTravelerPhase('travel', duration, function () {
+        if (travelerArcEl) travelerArcEl.style.display = 'none';
+        if (travelerEl) travelerEl.setAttribute('transform', 'translate(' + sTo.u.toFixed(2) + ' ' + sTo.v.toFixed(2) + ')');
+
+        // 到达后点亮该航段的已走轨迹线
+        if (travelerTraversedEls[hopIndex]) {
+          travelerTraversedEls[hopIndex].style.display = '';
+        }
+
+        syncTravelerHopVisuals(hopIndex + 1, true);
+        updateTravelerStatus((sTo.stationIndex) + '/' + odysseyStations.length + ' 站 · ' + sTo.city);
+
+        enterTravelerPhase('pause', 450, function () {
+          startHop(hopIndex + 1);
+        });
+      });
+    }
+
+    function travelerTick(now) {
+      if (!travelerState.running || travelerState.paused) return;
+
+      var elapsed = now - travelerState.phaseStartTime;
+      var progress = Math.min(1, elapsed / travelerState.phaseDuration);
+
+      if (travelerState.phase === 'travel') {
+        var t = easeInOutQuad(progress);
+        var sFrom = odysseyStations[travelerState.currentHop];
+        var sTo = odysseyStations[travelerState.currentHop + 1];
+        var ctrl = getArcControlPoint(sFrom.u, sFrom.v, sTo.u, sTo.v);
+
+        var u = (1 - t) * (1 - t) * sFrom.u + 2 * (1 - t) * t * ctrl.cx + t * t * sTo.u;
+        var v = (1 - t) * (1 - t) * sFrom.v + 2 * (1 - t) * t * ctrl.cy + t * t * sTo.v;
+
+        if (travelerEl) {
+          travelerEl.setAttribute('transform', 'translate(' + u.toFixed(2) + ' ' + v.toFixed(2) + ')');
+        }
+      }
+
+      if (progress >= 1) {
+        var cb = travelerState.phaseCallback;
+        travelerState.phaseCallback = null;
+        if (cb) cb();
+      } else {
+        travelerState.rafId = requestAnimationFrame(travelerTick);
+      }
+    }
+
+    function startTravelerAnimation() {
+      stopTravelerAnimation();
+      if (!odysseyStations.length || !travelerEl) return;
+      if (odysseyLayer) odysseyLayer.classList.remove('is-completed');
+
+      for (var tr = 0; tr < travelerTraversedEls.length; tr++) {
+        if (travelerTraversedEls[tr]) travelerTraversedEls[tr].style.display = 'none';
+      }
+
+      var firstSt = odysseyStations[0];
+      travelerEl.setAttribute('transform', 'translate(' + firstSt.u.toFixed(2) + ' ' + firstSt.v.toFixed(2) + ')');
+      syncTravelerHopVisuals(0, false);
+
+      if (odysseyStations.length === 1) {
+        updateTravelerStatus('1/1 站 · ' + firstSt.city);
+        return;
+      }
+
+      travelerState.running = true;
+      travelerState.paused = false;
+      travelerState.pausedByModal = false;
+      travelerState.completed = false;
+      travelerState.currentHop = 0;
+      updatePlayPauseBtnUI();
+      updateTravelerStatus('1/' + odysseyStations.length + ' 站 · ' + firstSt.city);
+
+      enterTravelerPhase('pause', 500, function () {
+        startHop(0);
+      });
+    }
+
+    function pauseTraveler() {
+      if (!travelerState.running || travelerState.paused) return;
+      travelerState.paused = true;
+      var now = performance.now();
+      travelerState.elapsedBeforePause = Math.max(0, Math.min(travelerState.phaseDuration, now - travelerState.phaseStartTime));
+      if (travelerState.rafId) {
+        cancelAnimationFrame(travelerState.rafId);
+        travelerState.rafId = null;
+      }
+      var curSt = odysseyStations[travelerState.currentHop] || odysseyStations[0];
+      updatePlayPauseBtnUI();
+      updateTravelerStatus((travelerState.currentHop + 1) + '/' + odysseyStations.length + ' 站 · ' + (curSt ? curSt.city : '') + ' (已暂停)');
+    }
+
+    function resumeTraveler() {
+      if (!travelerState.running) {
+        startTravelerAnimation();
+        return;
+      }
+      if (!travelerState.paused) return;
+      travelerState.paused = false;
+      updatePlayPauseBtnUI();
+
+      if (travelerState.phase === 'station-stay') {
+        if (travelerState.currentHop >= odysseyStations.length - 1) {
+          startTravelerAnimation();
+        } else {
+          startHop(travelerState.currentHop);
+        }
+        return;
+      }
+
+      travelerState.phaseStartTime = performance.now() - (travelerState.elapsedBeforePause || 0);
+      travelerState.rafId = requestAnimationFrame(travelerTick);
+    }
+
+    function toggleTravelerPause() {
+      if (currentMode !== 'odyssey') return;
+      travelerState.pausedByModal = false;
+      if (travelerState.completed) {
+        startTravelerAnimation();
+      } else if (!travelerState.running) {
+        startTravelerAnimation();
+      } else if (travelerState.paused) {
+        resumeTraveler();
+      } else {
+        pauseTraveler();
+      }
+    }
+
+    function jumpToStation(stationIndex) {
+      if (stationIndex < 0 || stationIndex >= odysseyStations.length) return;
+      if (travelerState.rafId) {
+        cancelAnimationFrame(travelerState.rafId);
+        travelerState.rafId = null;
+      }
+      var isAtEnd = (stationIndex >= odysseyStations.length - 1 && stationIndex > 0);
+      travelerState.running = !isAtEnd;
+      travelerState.paused = true;
+      travelerState.pausedByModal = false;
+      travelerState.completed = isAtEnd;
+      if (odysseyLayer) {
+        if (isAtEnd) odysseyLayer.classList.add('is-completed');
+        else odysseyLayer.classList.remove('is-completed');
+      }
+      travelerState.currentHop = stationIndex;
+      travelerState.phase = 'station-stay';
+      travelerState.elapsedBeforePause = 0;
+      travelerState.phaseDuration = 0;
+
+      var targetSt = odysseyStations[stationIndex];
+      if (travelerEl) {
+        travelerEl.setAttribute('transform', 'translate(' + targetSt.u.toFixed(2) + ' ' + targetSt.v.toFixed(2) + ')');
+      }
+      if (travelerArcEl) {
+        travelerArcEl.style.display = 'none';
+      }
+
+      for (var tr = 0; tr < travelerTraversedEls.length; tr++) {
+        if (travelerTraversedEls[tr]) {
+          travelerTraversedEls[tr].style.display = (tr < stationIndex) ? '' : 'none';
+        }
+      }
+
+      syncTravelerHopVisuals(stationIndex, true);
+      updatePlayPauseBtnUI();
+      if (isAtEnd) {
+        updateTravelerStatus('终点站 · ' + targetSt.city + ' (漫游完毕)');
+      } else {
+        updateTravelerStatus((targetSt.stationIndex) + '/' + odysseyStations.length + ' 站 · ' + targetSt.city + ' (已暂停)');
+      }
+    }
+
+    function updatePlayPauseBtnUI() {
+      ensureOdysseyPlayer();
+      var btn = playerEl ? playerEl.querySelector('#odyssey-play-btn') : document.getElementById('odyssey-play-btn');
+      var label = playerEl ? playerEl.querySelector('#odyssey-play-label') : document.getElementById('odyssey-play-label');
+      if (btn) {
+        var text = travelerState.completed ? '↺ 重播' : (travelerState.paused ? '▶ 继续' : '⏸ 暂停');
+        if (label) {
+          label.textContent = text;
+        } else {
+          btn.textContent = text;
+        }
+        btn.classList.toggle('is-paused', travelerState.paused && !travelerState.completed);
+      }
+      var replayBtn = playerEl ? playerEl.querySelector('#odyssey-replay-btn') : document.getElementById('odyssey-replay-btn');
+      if (replayBtn) {
+        replayBtn.style.display = travelerState.completed ? 'none' : '';
+      }
+    }
+
+    function updateTravelerStatus(text) {
+      ensureOdysseyPlayer();
+      var el = playerEl ? playerEl.querySelector('#odyssey-status-text') : document.getElementById('odyssey-status-text');
+      if (el) el.textContent = text || '';
+    }
+
+    function updateOdysseyTraveler(s) {
+      if (!odysseyStations.length) return;
+      var k = (host.clientWidth || VIEW_W) / VIEW_W;
+      var inv = 1 / (k * s);
+
+      if (travelerArcEl) {
+        travelerArcEl.setAttribute('stroke-width', (1.8 * inv).toFixed(3));
+      }
+      var baseTrackW = (1.1 * inv).toFixed(3);
+      for (var bi = 0; bi < travelerBaseTrackEls.length; bi++) {
+        if (travelerBaseTrackEls[bi]) {
+          travelerBaseTrackEls[bi].setAttribute('stroke-width', baseTrackW);
+        }
+      }
+      var travTrackW = (1.6 * inv).toFixed(3);
+      for (var ti = 0; ti < travelerTraversedEls.length; ti++) {
+        if (travelerTraversedEls[ti]) {
+          travelerTraversedEls[ti].setAttribute('stroke-width', travTrackW);
+        }
+      }
+
+      var stRadius = 9 * inv;
+      var stFs = 10 * inv;
+      var strokeW = (1.2 * inv).toFixed(3);
+      var tagY = (-14 * inv).toFixed(2);
+      var tagFs = (11 * inv).toFixed(2);
+
+      for (var i = 0; i < travelerStationEls.length; i++) {
+        var elObj = travelerStationEls[i];
+        elObj.cirEl.setAttribute('r', String(stRadius.toFixed(2)));
+        elObj.cirEl.setAttribute('stroke-width', strokeW);
+        if (elObj.beaconEl) {
+          elObj.beaconEl.setAttribute('r', String(stRadius.toFixed(2)));
+        }
+        elObj.numEl.setAttribute('font-size', String(stFs.toFixed(2)));
+        if (elObj.tagEl) {
+          elObj.tagEl.setAttribute('y', tagY);
+          elObj.tagEl.setAttribute('font-size', tagFs);
+        }
+      }
+
+      if (travelerEl) {
+        var avR = 14 * inv;
+        var avD = 28 * inv;
+        if (travelerRingEl) {
+          travelerRingEl.setAttribute('r', avR.toFixed(2));
+          travelerRingEl.setAttribute('stroke-width', (1.5 * inv).toFixed(3));
+        }
+        if (travelerBgEl) {
+          travelerBgEl.setAttribute('r', (13.5 * inv).toFixed(2));
+        }
+        if (travelerClipCir) {
+          travelerClipCir.setAttribute('r', avR.toFixed(2));
+        }
+        if (travelerImgEl) {
+          travelerImgEl.setAttribute('x', (-avR).toFixed(2));
+          travelerImgEl.setAttribute('y', (-avR).toFixed(2));
+          travelerImgEl.setAttribute('width', avD.toFixed(2));
+          travelerImgEl.setAttribute('height', avD.toFixed(2));
+        }
+        if (travelerFallbackTxt) {
+          travelerFallbackTxt.setAttribute('font-size', (11 * inv).toFixed(2));
+        }
+      }
+    }
+
+    // =========================================================================
+    // 渲染分发与交互
+    // =========================================================================
+    function renderOdysseyLayer() {
+      renderOdysseyTraveler();
+      startTravelerAnimation();
+    }
+
+    function updateOdyssey(s) {
+      updateOdysseyTraveler(s);
+    }
+
+    function pickOdysseyStation(mx, my, isTouch) {
+      if (currentMode !== 'odyssey') return -1;
+      var s = zoom.scale;
+      var k = (host.clientWidth || VIEW_W) / VIEW_W;
+      var tol = isTouch ? 22 : 12;
+      var baseR = 14;
+      var maxHitR = baseR + tol;
+      var best = -1, bestD = 1e9;
+
+      for (var i = travelerStationEls.length - 1; i >= 0; i--) {
+        var elObj = travelerStationEls[i];
+        var uCity = elObj.uCity;
+        var sx = zoom.tx + uCity.u * k * s;
+        var sy = zoom.ty + uCity.v * k * s;
+        var dx = mx - sx;
+        var dy = my - sy;
+        var d2 = dx * dx + dy * dy;
+        if (d2 <= maxHitR * maxHitR && d2 < bestD) {
+          bestD = d2;
+          best = elObj.uCity.firstStation ? odysseyStations.indexOf(elObj.uCity.firstStation) : 0;
+        }
+      }
+      return best;
+    }
+
+    function showOdysseyTip(si, e) {
+      if (si < 0 || si >= odysseyStations.length) { hideTip(); return; }
+      var st = odysseyStations[si];
+      var dateInfo = (st.startDate === st.endDate ? st.startDate : (st.startDate + ' ~ ' + st.endDate));
+      var text = '';
+
+      var visits = [];
+      for (var k = 0; k < odysseyStations.length; k++) {
+        if (odysseyStations[k].city === st.city) visits.push(odysseyStations[k].stationIndex);
+      }
+      var vText = visits.length > 1 ? ('第 ' + visits.join('、') + ' 站') : ('第 ' + st.stationIndex + ' 站');
+      var allItems = getCityAllOdysseyItems(st.city);
+      var countInfo = allItems.length > 1 ? (' (共 ' + allItems.length + ' 场演出)') : (dateInfo ? (' (' + dateInfo + ')') : '');
+      text = vText + ' · ' + st.city + countInfo;
+      placeTip(text, e, 12);
+    }
+
+    function ensureOdysseyPlayer() {
+      if (playerEl && toggleEl && host.contains(playerEl) && host.contains(toggleEl)) return;
+      var existingPlayer = host.querySelector('.odyssey-player') || document.getElementById('odyssey-player');
+      if (existingPlayer) {
+        playerEl = existingPlayer;
+      } else {
+        playerEl = document.createElement('div');
+        playerEl.id = 'odyssey-player';
+        playerEl.className = 'odyssey-player';
+        playerEl.hidden = true;
+        playerEl.innerHTML =
+          '<button type="button" class="odyssey-player-btn" id="odyssey-prev-btn" title="定位到上一站 (快捷键: ←)" aria-label="上一站">⏮</button>' +
+          '<button type="button" class="odyssey-player-btn is-play" id="odyssey-play-btn" title="暂停/继续 (快捷键: 空格)" aria-label="暂停或继续">' +
+            '<span id="odyssey-play-label">⏸ 暂停</span>' +
+          '</button>' +
+          '<button type="button" class="odyssey-player-btn" id="odyssey-next-btn" title="定位到下一站 (快捷键: →)" aria-label="下一站">⏭</button>' +
+          '<button type="button" class="odyssey-player-btn" id="odyssey-replay-btn" title="从第一站重新漫游 (快捷键: R)" aria-label="重播">↺</button>' +
+          '<span class="odyssey-player-status" id="odyssey-status-text"></span>' +
+          '<button type="button" class="odyssey-player-close" id="odyssey-player-close" title="隐藏控制条" aria-label="隐藏控制条">' +
+            '<svg viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>' +
+          '</button>';
+        playerEl.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
+        playerEl.addEventListener('click', function (e) { e.stopPropagation(); });
+        host.appendChild(playerEl);
+      }
+
+      var closeBtn = playerEl.querySelector('#odyssey-player-close');
+      if (closeBtn && !closeBtn._bound) {
+        closeBtn._bound = true;
+        closeBtn.addEventListener('click', function (e) {
+          e.stopPropagation();
+          setOdysseyPlayerCollapsed(true);
+        });
+      }
+
+      var existingToggle = host.querySelector('.odyssey-player-toggle') || document.getElementById('odyssey-player-toggle');
+      if (existingToggle) {
+        toggleEl = existingToggle;
+      } else {
+        toggleEl = document.createElement('button');
+        toggleEl.type = 'button';
+        toggleEl.id = 'odyssey-player-toggle';
+        toggleEl.className = 'odyssey-player-toggle';
+        toggleEl.hidden = true;
+        toggleEl.setAttribute('title', '展开巡演控制');
+        toggleEl.setAttribute('aria-label', '展开巡演控制');
+        toggleEl.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>';
+        toggleEl.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
+        toggleEl.addEventListener('click', function (e) {
+          e.stopPropagation();
+          setOdysseyPlayerCollapsed(false);
+        });
+        host.appendChild(toggleEl);
+      }
+    }
+
+    function setOdysseyPlayerCollapsed(collapsed) {
+      ensureOdysseyPlayer();
+      odysseyPlayerCollapsed = !!collapsed;
+      window._odysseyPlayerCollapsed = odysseyPlayerCollapsed;
+      if (currentMode !== 'odyssey' || !odysseyStations.length) {
+        if (playerEl) playerEl.hidden = true;
+        if (toggleEl) toggleEl.hidden = true;
+        return;
+      }
+      if (odysseyPlayerCollapsed) {
+        if (playerEl) playerEl.hidden = true;
+        if (toggleEl) toggleEl.hidden = false;
+      } else {
+        if (playerEl) playerEl.hidden = false;
+        if (toggleEl) toggleEl.hidden = true;
+      }
+    }
+
+    function bindOdysseyPlayerEvents() {
+      ensureOdysseyPlayer();
+      if (!playerEl || playerEl._bound) return;
+      playerEl._bound = true;
+
+      var playBtn = playerEl.querySelector('#odyssey-play-btn');
+      if (playBtn) {
+        playBtn.addEventListener('click', function (e) {
+          e.stopPropagation();
+          toggleTravelerPause();
+        });
+      }
+
+      var prevBtn = playerEl.querySelector('#odyssey-prev-btn');
+      if (prevBtn) {
+        prevBtn.addEventListener('click', function (e) {
+          e.stopPropagation();
+          if (travelerState.currentHop > 0) {
+            jumpToStation(travelerState.currentHop - 1);
+          }
+        });
+      }
+
+      var nextBtn = playerEl.querySelector('#odyssey-next-btn');
+      if (nextBtn) {
+        nextBtn.addEventListener('click', function (e) {
+          e.stopPropagation();
+          if (travelerState.currentHop < odysseyStations.length - 1) {
+            jumpToStation(travelerState.currentHop + 1);
+          }
+        });
+      }
+
+      var replayBtn = playerEl.querySelector('#odyssey-replay-btn');
+      if (replayBtn) {
+        replayBtn.addEventListener('click', function (e) {
+          e.stopPropagation();
+          startTravelerAnimation();
+        });
+      }
+    }
+
+    function setMode(mode) {
+      currentMode = mode;
+      var isOdyssey = (mode === 'odyssey');
+      if (isOdyssey) {
+        setOdysseyPlayerCollapsed(odysseyPlayerCollapsed);
+        bindOdysseyPlayerEvents();
+        updatePlayPauseBtnUI();
+        stopClusterAnimation(true);
+        odysseyLayer.removeAttribute('hidden');
+        if (clusterLayer) {
+          clusterLayer.setAttribute('hidden', '');
+          clusterLayer.style.display = 'none';
+        }
+        for (var i = 0; i < dots.length; i++) hideDot(i);
+        if (odysseyStations && odysseyStations.length) {
+          colorCountries(odysseyStations);
+        }
+        syncEmpty(odysseyStations.length === 0);
+        closePicker();
+        hideTip();
+        renderOdysseyLayer();
+        updateOdyssey(zoom.scale);
+      } else {
+        ensureOdysseyPlayer();
+        if (playerEl) playerEl.hidden = true;
+        if (toggleEl) toggleEl.hidden = true;
+        stopTravelerAnimation();
+        odysseyLayer.setAttribute('hidden', '');
+        if (clusterLayer) {
+          clusterLayer.removeAttribute('hidden');
+          clusterLayer.style.display = '';
+        }
+        for (var d = 0; d < dots.length; d++) {
+          if (dots[d] && dots[d].el) dots[d].el.style.display = '';
+        }
+        resetClusters();
+        updateClusters();
+        colorCountries(cities);
+        syncEmpty(cities.length === 0);
+        closePicker();
+        hideTip();
+      }
+      applyZoom();
+    }
+
+    function applyOdysseyData(stations, stats, singerInfo) {
+      currentSingerInfo = singerInfo || currentSingerInfo;
+      lastOdysseyStats = stats;
+      odysseyStations = (stations || []).map(function (st) {
+        var p = project(st.lat, st.lng);
+        return Object.assign({}, st, { u: p.x, v: p.y });
+      }).filter(function (st) { return isFinite(st.u) && isFinite(st.v); });
+
+      renderOdysseyLayer();
+      updateOdyssey(zoom.scale);
+
+      if (currentMode === 'odyssey') {
+        colorCountries(odysseyStations);
+        syncEmpty(odysseyStations.length === 0);
+        setOdysseyPlayerCollapsed(odysseyPlayerCollapsed);
+        bindOdysseyPlayerEvents();
+        updatePlayPauseBtnUI();
+      }
     }
 
     // ---- 1) 有数据的国家着色(点位于该 path 内部) ----
@@ -501,8 +1919,14 @@
     // 但内容由 SVG 渲染器按新 CTM 直接画进布局尺寸,分辨率不再被拉伸。
     // user-unit 坐标空间不变 → 点位半径、省界线宽、clipPath 的既有反缩数学全部照旧。
     function clampScale(s) { return Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, s)); }
+    function syncTouchAction() {
+      var ta = (zoom.scale > 1.01 || pointers.size >= 2) ? 'none' : 'pan-y';
+      host.style.touchAction = ta;
+      svg.style.touchAction = ta;
+    }
     function applyZoom() {
       closePicker(); // 缩放后点间距离已变,重叠态随之改变,选择器作废
+      syncTouchAction();
       var W = host.clientWidth || 1;
       var H = host.clientHeight || 1;
       var s = zoom.scale;
@@ -518,9 +1942,13 @@
         vx = 0; vy = 0; vw = VIEW_W; vh = VIEW_H;
       }
       svg.setAttribute('viewBox', vx.toFixed(4) + ' ' + vy.toFixed(4) + ' ' + vw.toFixed(4) + ' ' + vh.toFixed(4));
-      updateDots(s);
+      if (currentMode === 'odyssey') {
+        updateOdyssey(s);
+      } else {
+        updateDots(s);
+        updateClusters();   // 聚合成员随屏幕距离变化:缩放即重算
+      }
       updateStrokes(s);
-      updateClusters();   // 聚合成员随屏幕距离变化:缩放即重算
     }
     // 点位半径 + 描边随缩放反向:整体屏幕尺寸恒定,橙色核心不消失
     function updateDots(s) {
@@ -620,8 +2048,10 @@
       return { x: e.clientX - r.left, y: e.clientY - r.top };
     }
 
+    var downTargetStation = null;
     function pointerDown(e) {
       if (e.target.closest && e.target.closest('.map__zoom')) return;
+      downTargetStation = (currentMode === 'odyssey' && e.target.closest) ? e.target.closest('.odyssey-station') : null;
       if (!pointers.size) {
         // 新手势(首指):重置本次手势状态
         drag = null;
@@ -630,10 +2060,13 @@
         closePicker(); // 用户在地图上重新点按 → 收掉已开的邻近城市选择器
       }
       pointers.set(e.pointerId, localXY(e));
+      var isTouchUnzoomed = (e.pointerType === 'touch' && zoom.scale <= 1.01 && pointers.size === 1);
       if (pointers.size === 1) {
         var p = pointers.get(e.pointerId);
-        drag = { sx: p.x, sy: p.y, stx: zoom.tx, sty: zoom.ty, moved: false, pointerType: e.pointerType };
-        try { if (svg.setPointerCapture) svg.setPointerCapture(e.pointerId); } catch (err) {}
+        drag = { sx: p.x, sy: p.y, stx: zoom.tx, sty: zoom.ty, moved: false, pointerType: e.pointerType, passthrough: isTouchUnzoomed };
+        if (!isTouchUnzoomed) {
+          try { if (svg.setPointerCapture) svg.setPointerCapture(e.pointerId); } catch (err) {}
+        }
       } else if (pointers.size === 2) {
         // 第二指 → 进入捏合;结束单指拖动画,记录捏合基线
         drag = null;
@@ -645,9 +2078,12 @@
           my0: (arr[0].y + arr[1].y) / 2
         };
         allowTap = false; // 多指手势绝不当作点按
-        try { if (svg.setPointerCapture) svg.setPointerCapture(e.pointerId); } catch (err) {}
+        pointers.forEach(function (_, pid) {
+          try { if (svg.setPointerCapture) svg.setPointerCapture(pid); } catch (err) {}
+        });
       }
-      svg.style.cursor = 'grabbing';
+      syncTouchAction();
+      if (!isTouchUnzoomed) svg.style.cursor = 'grabbing';
     }
 
     function pointerMove(e) {
@@ -676,6 +2112,9 @@
         // 移动端手指接触面大,抬起存在生理微动;触控容差放大到 16px(工业标准 touch slop),避免误判为拖拽
         var moveThresh = (e.pointerType === 'touch' || drag.pointerType === 'touch') ? 16 : 5;
         if (Math.abs(dx) + Math.abs(dy) > moveThresh) { drag.moved = true; allowTap = false; }
+        if (e.pointerType === 'touch' && zoom.scale <= 1.01 && pointers.size === 1) {
+          return; // 未放大时单指触摸不吞掉页面纵向滚动
+        }
         if (drag.moved) {
           zoom.tx = drag.stx + dx;
           zoom.ty = drag.sty + dy;
@@ -689,6 +2128,7 @@
       var hadPinch = !!pinchRef;
       pointers.delete(e.pointerId);
       try { if (svg.releasePointerCapture) svg.releasePointerCapture(e.pointerId); } catch (err) {}
+      syncTouchAction();
       if (hadPinch && pointers.size === 1) {
         // 双指 → 剩一指:捏合结束,转单指续拖(起点=剩指当前位置;moved=true 抑制误点)
         var rem = Array.from(pointers.values())[0];
@@ -703,15 +2143,33 @@
             var p = screenToSvg(e);
             var isTouch = e.pointerType === 'touch' || drag.pointerType === 'touch' ||
               (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
-            // 命中顺序与绘制层级一致(点在上、徽章在下):先试可见点,再试聚合徽章
-            var idx = pickDot(p.x, p.y, isTouch);
-            if (idx >= 0) {
-              // 命中点与可见邻点在当前缩放下重叠 → 先弹「邻近城市」选择器,选中再开弹窗
-              if (!openPicker(idx, p.x, p.y) && conf.onCityClick) conf.onCityClick(cities[idx].c);
+            if (currentMode === 'odyssey') {
+              var si = -1;
+              var targetCity = downTargetStation ? downTargetStation.getAttribute('data-city') : null;
+              if (downTargetStation && downTargetStation.getAttribute('data-idx')) {
+                si = parseInt(downTargetStation.getAttribute('data-idx'), 10);
+              }
+              if (si < 0 || si >= odysseyStations.length) {
+                si = pickOdysseyStation(p.x, p.y, isTouch);
+              }
+              if (si >= 0 || targetCity) {
+                var st = (si >= 0) ? odysseyStations[si] : { city: targetCity, items: [] };
+                triggerOdysseyStation({
+                  city: targetCity || st.city,
+                  items: st.items || []
+                });
+              }
             } else {
-              var ci = pickCluster(p.x, p.y, isTouch);
-              if (ci >= 0) {
-                tapCluster(ci, p.x, p.y);   // 点中聚合点:弹成员列表
+              // 命中顺序与绘制层级一致(点在上、徽章在下):先试可见点,再试聚合徽章
+              var idx = pickDot(p.x, p.y, isTouch);
+              if (idx >= 0) {
+                // 命中点与可见邻点在当前缩放下重叠 → 先弹「邻近城市」选择器,选中再开弹窗
+                if (!openPicker(idx, p.x, p.y) && conf.onCityClick) conf.onCityClick(cities[idx].c);
+              } else {
+                var ci = pickCluster(p.x, p.y, isTouch);
+                if (ci >= 0) {
+                  tapCluster(ci, p.x, p.y);   // 点中聚合点:弹成员列表
+                }
               }
             }
           }
@@ -721,6 +2179,7 @@
       if (pointers.size === 0) {
         pinchRef = null;
         drag = null;
+        downTargetStation = null;
         svg.style.cursor = 'grab';
         allowTap = true; // 手势结束,复位
       }
@@ -929,11 +2388,12 @@
       var total = 0, names = [];
       for (var q = 0; q < cl.ids.length; q++) {
         var dt = dots[cl.ids[q]].d;
-        total += dt.c.count || 0;
-        if (q < 3) names.push(dt.c.city);
+        var cObj = (dt && dt.c) ? dt.c : (dt || {});
+        total += (cObj.count || (cObj.items ? cObj.items.length : 1));
+        if (q < 3) names.push(cObj.city || '未知');
       }
       var label = names.join('、') + (cl.ids.length > 3 ? ' 等' : '');
-      return label + ' · ' + cl.ids.length + ' 城 / 共 ' + total + ' 场';
+      return label + ' · ' + cl.ids.length + ' 城 / 共 ' + (cl.totalCount || total) + ' 场';
     }
     function showTip(i, e) {
       if (i < 0) { hideTip(); return; }
@@ -953,6 +2413,13 @@
       if (e.pointerType !== 'mouse') return;     // 触摸/笔:不显示悬浮黑卡
       if (pickerEl && !pickerEl.hidden) return;  // 邻近城市选择器开着:只显示选择器
       var p = screenToSvg(e);
+      if (currentMode === 'odyssey') {
+        var si = pickOdysseyStation(p.x, p.y, false);
+        if (si >= 0) { showOdysseyTip(si, e); svg.style.cursor = 'pointer'; return; }
+        hideTip();
+        svg.style.cursor = 'grab';
+        return;
+      }
       var i = pickDot(p.x, p.y); // 命中顺序与绘制层级一致:点在上先于点
       if (i >= 0) { showTip(i, e); svg.style.cursor = 'pointer'; return; }
       var ci = pickCluster(p.x, p.y);
@@ -968,17 +2435,67 @@
     tipEl.hidden = true;
     host.appendChild(tipEl);
 
+    // 巡演控制条与折叠唤起图标(左上角)
+    ensureOdysseyPlayer();
+    bindOdysseyPlayerEvents();
+
     host.appendChild(zoomCtrl);
     svg.style.cursor = 'grab';
     fitToPoints();   // 首帧按全部提交点自动取景(不再是世界全图)
     applyZoom();
     updateZoomButtons();
 
+    // 漫游键盘控制(空格键暂停/继续/重播，左右方向键定位上一站/下一站，R键重播)
+    window.addEventListener('keydown', function (e) {
+      if (currentMode !== 'odyssey') return;
+      var tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable)) return;
+      if (document.body.classList.contains('modal-open') ||
+          document.querySelector('#modal.open') ||
+          document.querySelector('.dialog-modal.is-open') ||
+          document.querySelector('.dialog-overlay.is-open')) return;
+
+      if (e.key === ' ' || e.code === 'Space') {
+        e.preventDefault();
+        toggleTravelerPause();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        if (travelerState.currentHop > 0) {
+          jumpToStation(travelerState.currentHop - 1);
+        }
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        if (travelerState.currentHop < odysseyStations.length - 1) {
+          jumpToStation(travelerState.currentHop + 1);
+        }
+      } else if (e.key === 'r' || e.key === 'R') {
+        e.preventDefault();
+        startTravelerAnimation();
+      }
+    });
+
     // 无数据提示
     syncEmpty(cities.length === 0);
 
-    return { applyData: applyData };
+    return {
+      applyData: applyData,
+      applyOdysseyData: applyOdysseyData,
+      setMode: setMode,
+      getMode: function () { return currentMode; },
+      startTravelerAnimation: startTravelerAnimation,
+      stopTravelerAnimation: stopTravelerAnimation
+    };
   }
 
-  window.DTMap = { project: project, render: render, prefetch: prefetch, VIEW_W: VIEW_W, VIEW_H: VIEW_H };
+  window.DTMap = {
+    project: project,
+    render: render,
+    prefetch: prefetch,
+    getInstance: function (containerId) {
+      var el = document.getElementById(containerId);
+      return el ? el._dtmap : null;
+    },
+    VIEW_W: VIEW_W,
+    VIEW_H: VIEW_H
+  };
 })();

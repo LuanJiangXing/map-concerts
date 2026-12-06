@@ -18,6 +18,8 @@
   var FILTER_SEARCH_THRESHOLD = 25; // 类别标签 ≥25 → 面板列内给快速过滤框(歌曲等大目录);年份等短列不出现
   var megaRoot = null, megaPanel = null; // 单一大下拉(见 buildFilters)
   var yearBar = null; // 年份跨度条实例(/js/yearbar.js;渲染与筛选状态贯通,见 mountYearBar)
+  var currentMapMode = 'distribution'; // 'distribution' | 'odyssey'
+  var currentOdysseyRange = null; // { startYear, endYear, startMonth, endMonth }
   // 筛选按钮图标:三条横线 + 把手(geoguessr preferences 同款,内联以免外链/新请求)
   var ICON_PREFS =
     '<path d="M23,3H12v2h11c.552,0,1-.448,1-1s-.448-1-1-1Z"/>' +
@@ -35,14 +37,34 @@
   }
   var singerMatch = location.pathname.match(/^\/singer\/([A-Za-z0-9_-]+)/);
   var singer = singerMatch ? decodeURIComponent(singerMatch[1]) : null;
+  var currentSingerMeta = null;
 
-  /** 按城市聚合演出(取该城市第一条的坐标) */
+  /** 判断演出是否具备真实城市与合法地球坐标 */
+  function hasGeo(p) {
+    if (!p || !p.city) return false;
+    if (p.lat === '' || p.lat == null || p.lng === '' || p.lng == null) return false;
+    var la = Number(p.lat), ln = Number(p.lng);
+    return isFinite(la) && isFinite(ln) && la >= -90 && la <= 90 && ln >= -180 && ln <= 180;
+  }
+
+  /** 将演出列表拆分为「有坐标」与「地点待考」两组 */
+  function splitByGeo(list) {
+    var known = [], unknown = [];
+    (list || []).forEach(function (p) {
+      if (hasGeo(p)) known.push(p);
+      else unknown.push(p);
+    });
+    return { known: known, unknown: unknown };
+  }
+
+  /** 按城市聚合有坐标的演出(取该城市第一条的坐标) */
   function groupByCity(list) {
     var m = {};
-    list.forEach(function (p) {
-      var key = p.city || '未知';
+    (list || []).forEach(function (p) {
+      if (!hasGeo(p)) return;
+      var key = p.city;
       if (!m[key]) {
-        m[key] = { city: key, lat: p.lat, lng: p.lng, count: 0, items: [] };
+        m[key] = { city: key, lat: Number(p.lat), lng: Number(p.lng), count: 0, items: [] };
       }
       m[key].count += 1;
       m[key].items.push(p);
@@ -50,11 +72,12 @@
     return Object.keys(m).map(function (k) { return m[k]; });
   }
 
-  /** 搜索词命中:标题或城市名含 searchQ(小写子串);空词恒真(与标签筛选 AND,见 matches) */
+  /** 搜索词命中:标题或城市名(无城市按「地点待考」匹配)含 searchQ(小写子串);空词恒真 */
   function hitSearch(p) {
     if (!searchQ) return true;
+    var cityText = hasGeo(p) ? p.city : '地点待考';
     return (p.title || '').toLowerCase().indexOf(searchQ) !== -1 ||
-           (p.city || '').toLowerCase().indexOf(searchQ) !== -1;
+           cityText.toLowerCase().indexOf(searchQ) !== -1;
   }
 
   /** 客户端筛选:搜索词先决(标题/城市命中,AND)+ 每个有选的类别须命中(AND);类别内任一选中标签命中即算(OR) */
@@ -205,6 +228,9 @@
     renderMap();
     refreshToggle();
     recomputeAvailability();
+    if (currentMapMode === 'odyssey') {
+      syncMapModeData();
+    }
   }
 
   /** 点年份条:切换该年标签勾选,并同步筛选面板里同一个 checkbox */
@@ -258,6 +284,147 @@
     selectedTagsByCategory[yc.id].add(tag.id);
   }
 
+  function dateRankAsc(p) {
+    return window.Auth && Auth.dateRank ? Auth.dateRank(p, 99999999) : 99999999;
+  }
+
+  function buildOdysseyData(perfs, range) {
+    if (!range) return { stations: [], stats: null };
+
+    var matched = perfs.filter(function (p) {
+      if (!hasGeo(p)) return false;
+      var rank = dateRankAsc(p);
+      if (rank >= 99999999) return false;
+      var y = Math.floor(rank / 10000);
+      var m = Math.floor((rank % 10000) / 100);
+      if (y < range.startYear || y > range.endYear) return false;
+      if (range.startYear === range.endYear && range.startMonth && range.endMonth) {
+        if (m > 0 && (m < range.startMonth || m > range.endMonth)) return false;
+      }
+      return true;
+    });
+
+    matched.sort(function (a, b) {
+      return dateRankAsc(a) - dateRankAsc(b);
+    });
+
+    var stations = [];
+    var current = null;
+    var distinctCities = new Set();
+
+    for (var i = 0; i < matched.length; i++) {
+      var p = matched[i];
+      if (p.city) distinctCities.add(p.city);
+      var cityKey = p.city || (Number(p.lat).toFixed(3) + ',' + Number(p.lng).toFixed(3));
+      if (current && current.cityKey === cityKey) {
+        current.items.push(p);
+        current.count++;
+        current.endDate = p.date || String(p.year);
+      } else {
+        current = {
+          stationIndex: stations.length + 1,
+          cityKey: cityKey,
+          city: p.city || '未知城市',
+          lat: p.lat,
+          lng: p.lng,
+          items: [p],
+          count: 1,
+          startDate: p.date || String(p.year),
+          endDate: p.date || String(p.year)
+        };
+        stations.push(current);
+      }
+    }
+
+    var rangeText = '';
+    var durationText = '';
+    if (range.startYear === range.endYear) {
+      if (range.startMonth === 1 && range.endMonth === 12) {
+        rangeText = range.startYear + ' 年';
+        durationText = '12 个月';
+      } else if (range.startMonth === range.endMonth) {
+        rangeText = range.startYear + '.' + (range.startMonth < 10 ? '0' : '') + range.startMonth;
+        durationText = '1 个月';
+      } else {
+        var mDiff = range.endMonth - range.startMonth + 1;
+        rangeText = range.startYear + '.' + (range.startMonth < 10 ? '0' : '') + range.startMonth + ' — ' +
+                    range.startYear + '.' + (range.endMonth < 10 ? '0' : '') + range.endMonth;
+        durationText = mDiff + ' 个月';
+      }
+    } else {
+      var yDiff = range.endYear - range.startYear + 1;
+      rangeText = range.startYear + ' — ' + range.endYear;
+      durationText = yDiff + ' 年';
+    }
+
+    var stats = {
+      rangeText: rangeText,
+      cityCount: distinctCities.size,
+      perfCount: matched.length,
+      durationText: durationText
+    };
+
+    return { stations: stations, stats: stats };
+  }
+
+  function syncMapModeData() {
+    var mapInst = window.DTMap ? window.DTMap.getInstance('map') : null;
+    if (!mapInst) return;
+
+    if (currentMapMode === 'odyssey') {
+      if (!currentOdysseyRange && yearBar && yearBar.getOdysseyRange) {
+        currentOdysseyRange = yearBar.getOdysseyRange();
+      }
+      var list = filtered();
+      var res = buildOdysseyData(list, currentOdysseyRange);
+      if (mapInst.applyOdysseyData) {
+        mapInst.applyOdysseyData(res.stations, res.stats, currentSingerMeta);
+      }
+    } else {
+      renderMap();
+    }
+  }
+
+  function setMapMode(targetMode, autoPlay) {
+    if (targetMode === currentMapMode) return;
+    currentMapMode = targetMode;
+
+    var btn = document.getElementById('map-mode-toggle');
+    if (btn) {
+      var isOdyssey = (currentMapMode === 'odyssey');
+      btn.classList.toggle('is-active', isOdyssey);
+      btn.setAttribute('aria-pressed', isOdyssey ? 'true' : 'false');
+      btn.dataset.mode = currentMapMode;
+      btn.setAttribute('title', isOdyssey ? '切回城市分布' : '巡演足迹');
+      btn.setAttribute('aria-label', isOdyssey ? '切回城市分布' : '巡演足迹');
+    }
+
+    if (yearBar && yearBar.setMode) {
+      yearBar.setMode(currentMapMode);
+    }
+    var mapInst = window.DTMap ? window.DTMap.getInstance('map') : null;
+    if (mapInst && mapInst.setMode) {
+      mapInst.setMode(currentMapMode);
+    }
+    syncUnknownBadge(splitByGeo(filtered()).unknown);
+    syncMapModeData();
+
+    if (currentMapMode === 'odyssey' && autoPlay) {
+      if (mapInst && mapInst.startTravelerAnimation) {
+        mapInst.startTravelerAnimation();
+      }
+    }
+  }
+
+  function bindModeSwitch() {
+    var btn = document.getElementById('map-mode-toggle');
+    if (!btn) return;
+    btn.addEventListener('click', function () {
+      var nextMode = (currentMapMode === 'odyssey') ? 'distribution' : 'odyssey';
+      setMapMode(nextMode, true);
+    });
+  }
+
   function mountYearBar() {
     var host = document.getElementById('stats');
     if (!host || !window.YearBar) return;
@@ -272,14 +439,60 @@
       years: years,
       ariaLabel: '按年份筛选演出',
       onToggle: toggleYear,
-      onClear: clearYearFilter
+      onClear: clearYearFilter,
+      onRangeChange: function (range) {
+        currentOdysseyRange = range;
+        if (currentMapMode === 'odyssey') {
+          syncMapModeData();
+        }
+      }
     });
   }
 
+  var _lastUnknownPerfs = [];
+
+  /** 在地图左下角渲染/同步「地点待考 · N 场」浮标（与地图同帧就绪，零假点、零跳动） */
+  function syncUnknownBadge(unknownList) {
+    _lastUnknownPerfs = unknownList || [];
+    var host = document.getElementById('map');
+    if (!host) return;
+    var btn = host.querySelector('.map-unknown-btn');
+    var shouldShow = _lastUnknownPerfs.length > 0 && currentMapMode !== 'odyssey';
+    if (!shouldShow) {
+      if (btn) btn.hidden = true;
+      return;
+    }
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'map-unknown-btn';
+      btn.innerHTML =
+        '<span class="map-unknown-btn__dot" aria-hidden="true"></span>' +
+        '<span class="map-unknown-btn__text"></span>';
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        if (!_lastUnknownPerfs.length || !window.Modal || !window.Modal.open) return;
+        window.Modal.open({
+          city: '地点待考',
+          isUnknownCity: true,
+          count: _lastUnknownPerfs.length,
+          items: _lastUnknownPerfs
+        });
+      });
+      host.appendChild(btn);
+    }
+    btn.querySelector('.map-unknown-btn__text').textContent = '地点待考 · ' + _lastUnknownPerfs.length + ' 场';
+    btn.setAttribute('aria-label', '地点待考，共 ' + _lastUnknownPerfs.length + ' 场演出');
+    btn.hidden = false;
+  }
+
   function updateYearBar(list) {
-    var summary = list.length + ' 场演出 · ' + groupByCity(list).length + ' 个城市';
+    var split = splitByGeo(list);
+    var cityCount = groupByCity(split.known).length;
+    var summary = list.length + ' 场演出 · ' + cityCount + ' 个城市';
     var el = document.getElementById('stats');
     if (!yearBar) { if (el) el.textContent = summary; return; }
+    if (currentMapMode === 'odyssey') return;
     var ctx = collectYearCounts();
     yearBar.update({
       counts: ctx.counts,
@@ -291,13 +504,22 @@
 
   function renderMap() {
     var list = filtered();
+    var split = splitByGeo(list);
     updateYearBar(list);
     window.DTMap.render({
       container: 'map',
-      cities: groupByCity(list),
+      cities: groupByCity(split.known),
       onCityClick: function (cityData) { window.Modal.open(cityData); },
-      // 地图 SVG 渲染完成后再淡入:页面内容一起出现,不再"先出框架、地图慢一拍"
-      onRendered: revealMap
+      // 地图 SVG 渲染完成后同步挂载地点待考浮标再淡入:页面内容同帧出现,绝不慢一拍
+      onRendered: function () {
+        syncUnknownBadge(split.unknown);
+        revealMap();
+        if (currentMapMode === 'odyssey') {
+          var mapInst = window.DTMap ? window.DTMap.getInstance('map') : null;
+          if (mapInst && mapInst.setMode) mapInst.setMode('odyssey');
+          syncMapModeData();
+        }
+      }
     });
   }
 
@@ -479,7 +701,10 @@
     });
     input.addEventListener('compositionend', function () { clearTimeout(timer); apply(); });
     input.addEventListener('keydown', function (e) {
-      if (e.key === 'Enter') { clearTimeout(timer); apply(); }
+      if (e.key === 'Enter') {
+        if (e.isComposing || e.keyCode === 229) return;
+        clearTimeout(timer); apply();
+      }
       if (e.key === 'Escape') {
         if (input.value) { input.value = ''; apply(); } // 有词:先清词(保持展开)
         else collapse();                                // 空:收起
@@ -492,6 +717,7 @@
     buildFilters();
     mountYearBar(); // 年份条须在 buildFilters 之后:点条需同步面板 checkbox(filterItems)
     bindSearch();
+    bindModeSwitch();
     revealToolbar(); // 立即让工具条、搜索框与年份条就绪，无需等待 1MB 地图 SVG 解析
     renderMap();
     recomputeAvailability(); // 基线:无勾选 → 计数=接口基线,统一计数节点/可见性(顺带初始化 dataset.avail)
@@ -535,51 +761,485 @@
 
   var isUnknownSinger = false;
 
-  /** 未知歌手:友好空态,不渲染空白地图;title/description 同步 */
+  /** 未知歌手 404 状态: 友好且明确的 404 提示，不渲染地图与筛选工具栏 */
   function showSingerNotFound() {
     isUnknownSinger = true;
-    document.title = '该歌手尚未收录 · 现场档案馆';
+    document.title = '404 · 该歌手尚未收录 · 现场档案馆';
     var metaDesc = document.getElementById('meta-description');
-    if (metaDesc) metaDesc.setAttribute('content', '该歌手尚未收录。欢迎在首页请求新增歌手。');
+    if (metaDesc) metaDesc.setAttribute('content', '404 - 该歌手尚未收录或页面不存在。欢迎在首页查看全部歌手或请求新增。');
+
+    // 面包屑明确提示 404
+    var nameEl = document.getElementById('singer-name');
+    if (nameEl) nameEl.textContent = '· 404 未知歌手';
+
+    // 隐藏顶部微简介和所有筛选/搜索工具条
+    var introEl = document.getElementById('singer-intro');
+    if (introEl) introEl.hidden = true;
+    var toolbar = document.querySelector('.toolbar');
+    if (toolbar) toolbar.hidden = true;
+
+    // 移除 loading 占位并隐藏地图容器
     var loading = document.getElementById('map-loading');
     if (loading) loading.remove();
-    revealToolbar();
     var map = document.getElementById('map');
     if (map) {
-      var p = document.createElement('p');
-      p.className = 'map-empty';
-      var span = document.createElement('span');
-      span.appendChild(document.createTextNode('该歌手尚未收录,去'));
-      var a = document.createElement('a');
-      a.href = '/';
-      a.textContent = '返回首页';
-      span.appendChild(a);
-      span.appendChild(document.createTextNode('看看其他歌手,或在首页「+」请求新增。'));
-      p.appendChild(span);
-      map.appendChild(p);
-      map.classList.add('is-ready');
+      map.hidden = true;
+      map.innerHTML = '';
     }
+
+    // 渲染明确的 404 提示卡片
+    var main = document.querySelector('main.wrap') || document.body;
+    var existing404 = document.getElementById('singer-404-view');
+    if (!existing404) {
+      var box = document.createElement('div');
+      box.id = 'singer-404-view';
+      box.className = 'singer-404';
+      box.setAttribute('role', 'alert');
+      box.innerHTML =
+        '<div class="singer-404__code">404</div>' +
+        '<h2 class="singer-404__title">该歌手尚未收录</h2>' +
+        '<p class="singer-404__desc">未找到该歌手的现场演出档案。可能链接地址输入有误，或该歌手尚未建立现场记录。</p>' +
+        '<div class="singer-404__actions">' +
+          '<a class="btn" href="/">← 返回首页查看全部歌手</a>' +
+          '<a class="btn btn--ghost" href="/?request=1">+ 请求新增该歌手</a>' +
+        '</div>';
+      main.appendChild(box);
+    }
+
+    // 解除页面门控与显示页脚
     var foot = document.getElementById('site-foot');
     if (foot) foot.classList.add('is-ready');
     window.__appReady = true;
   }
 
+  /** 根据演出 ID 在全量数据中反查城市并在当前页面呼出详情弹窗 */
+  function openPerformanceById(perfId) {
+    if (!perfId || !all || !all.length) return false;
+    var perfHit = null;
+    for (var pi = 0; pi < all.length; pi++) {
+      if (all[pi].id === perfId) { perfHit = all[pi]; break; }
+    }
+    if (!perfHit) return false;
+    var perfCity = null;
+    if (!hasGeo(perfHit)) {
+      var unknownAll = splitByGeo(all).unknown;
+      perfCity = { city: '地点待考', isUnknownCity: true, count: unknownAll.length, items: unknownAll };
+    } else {
+      var cities = groupByCity(all);
+      for (var ci = 0; ci < cities.length; ci++) {
+        if (cities[ci].items.indexOf(perfHit) !== -1) { perfCity = cities[ci]; break; }
+      }
+    }
+    if (perfCity && window.Modal && window.Modal.open) {
+      window.Modal.open(perfCity, perfHit.id);
+      return true;
+    }
+    return false;
+  }
+
+  var avatarSrc = (window.Auth && Auth.avatarSrc) ? Auth.avatarSrc : function (src) { return src; };
+  function avatarFallback(className, name) {
+    var fb = document.createElement('div');
+    fb.className = className + ' ' + className + '--fallback';
+    fb.setAttribute('aria-hidden', 'true');
+    fb.textContent = (name || '?').slice(0, 1);
+    return fb;
+  }
+  function buildAvatar(s, className, eager) {
+    var name = (s && (s.name_zh || s.name_en || s.id)) || '?';
+    if (!s || !s.portrait) return avatarFallback(className, name);
+    var img = document.createElement('img');
+    img.className = className;
+    img.src = avatarSrc(s.portrait);
+    img.alt = name;
+    img.loading = eager ? 'eager' : 'lazy';
+    img.decoding = 'async';
+    img.addEventListener('error', function () {
+      if (img.parentNode) img.parentNode.replaceChild(avatarFallback(className, name), img);
+    });
+    return img;
+  }
+
+  /** 歌手页专属「那年今日」演出回顾 —— 同帧就绪，与地图/工具条同时出现 */
+  function mountSingerTodayInHistory(singerId, initialData, todayMeta) {
+    var banner = document.getElementById('today-banner');
+    var bannerText = document.getElementById('today-banner-text');
+    var modal = document.getElementById('today-modal');
+    var modalBackdrop = document.getElementById('today-modal-backdrop');
+    var modalClose = document.getElementById('today-modal-close');
+    var modalDate = document.getElementById('today-modal-date');
+    var modalList = document.getElementById('today-modal-list');
+
+    if (!modal || !banner || !singerId) return null;
+
+    var todayKey = todayMeta.todayKey;
+    var todayDateText = todayMeta.todayDateText;
+    var isPreview = todayMeta.isPreview;
+
+    function openModal() {
+      modal.hidden = false;
+      document.body.style.overflow = 'hidden';
+      var dlg = modal.querySelector('.today-modal__dialog');
+      if (dlg) {
+        if (!dlg.hasAttribute('tabindex')) dlg.setAttribute('tabindex', '-1');
+        dlg.focus({ preventScroll: true });
+      }
+    }
+
+    function closeModal() {
+      modal.hidden = true;
+      document.body.style.overflow = '';
+    }
+
+    banner.addEventListener('click', openModal);
+    banner.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openModal();
+      }
+    });
+
+    if (modalClose) modalClose.addEventListener('click', closeModal);
+    if (modalBackdrop) modalBackdrop.addEventListener('click', closeModal);
+
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && !modal.hidden) {
+        closeModal();
+      }
+    });
+
+    var rendered = false;
+
+    function render(data) {
+      var items = (data && Array.isArray(data.items)) ? data.items : [];
+      if (!items.length) {
+        banner.hidden = true;
+        return;
+      }
+
+      var isFallback = !!data.is_fallback;
+      if (modalDate) {
+        modalDate.textContent = isFallback ? '近期现场回顾' : todayDateText;
+      }
+
+      if (modalList) {
+        modalList.innerHTML = '';
+        items.forEach(function (item) {
+          var card = document.createElement('a');
+          card.className = 'today-card';
+          card.href = '/singer/' + encodeURIComponent(singerId) + '?perf=' + encodeURIComponent(item.id);
+
+          var head = document.createElement('div');
+          head.className = 'today-card__head';
+
+          var singerWrap = document.createElement('div');
+          singerWrap.className = 'today-card__singer';
+
+          var sObj = currentSingerMeta || { id: singerId, name_zh: item.singer_name || singerId, portrait: item.singer_portrait };
+          var avatar = buildAvatar(sObj, 'today-card__avatar');
+          singerWrap.appendChild(avatar);
+
+          var sName = document.createElement('span');
+          sName.className = 'today-card__singer-name';
+          sName.textContent = item.singer_name || (currentSingerMeta && currentSingerMeta.name_zh) || singerId;
+          singerWrap.appendChild(sName);
+
+          head.appendChild(singerWrap);
+
+          var badge = document.createElement('span');
+          badge.className = 'today-card__anniversary';
+          badge.textContent = item.anniversary + ' 周年';
+          head.appendChild(badge);
+
+          card.appendChild(head);
+
+          var title = document.createElement('div');
+          title.className = 'today-card__title';
+          title.textContent = item.title || '现场演出';
+          card.appendChild(title);
+
+          var meta = document.createElement('div');
+          meta.className = 'today-card__meta';
+
+          if (isFallback && item.date_display) {
+            var daySpan = document.createElement('span');
+            daySpan.className = 'today-card__day';
+            daySpan.textContent = item.date_display + (item.relative_day ? ' (' + item.relative_day + ')' : '');
+            meta.appendChild(daySpan);
+
+            var dot0 = document.createElement('span');
+            dot0.className = 'today-card__dot';
+            dot0.textContent = '·';
+            meta.appendChild(dot0);
+          }
+
+          var yearSpan = document.createElement('span');
+          yearSpan.className = 'today-card__year';
+          yearSpan.textContent = item.year + '年';
+          meta.appendChild(yearSpan);
+
+          if (item.city) {
+            var dot1 = document.createElement('span');
+            dot1.className = 'today-card__dot';
+            dot1.textContent = '·';
+            meta.appendChild(dot1);
+
+            var citySpan = document.createElement('span');
+            citySpan.className = 'today-card__city';
+            citySpan.textContent = item.city;
+            meta.appendChild(citySpan);
+          }
+
+          if (item.venue) {
+            var dot2 = document.createElement('span');
+            dot2.className = 'today-card__dot';
+            dot2.textContent = '·';
+            meta.appendChild(dot2);
+
+            var venueSpan = document.createElement('span');
+            venueSpan.className = 'today-card__venue';
+            venueSpan.textContent = item.venue;
+            meta.appendChild(venueSpan);
+          }
+
+          card.appendChild(meta);
+
+          // 点击原地在当前页面呼出演出详情卡片
+          card.addEventListener('click', function (e) {
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+            e.preventDefault();
+            closeModal();
+            openPerformanceById(item.id);
+          });
+
+          modalList.appendChild(card);
+        });
+      }
+
+      // 渲染常驻条内容并解除隐藏
+      if (bannerText) {
+        if (isFallback) {
+          bannerText.innerHTML = '近期回顾 · 大前天至昨天共 <strong>' + items.length + '</strong> 场历史现场';
+        } else {
+          bannerText.innerHTML = todayDateText + ' · 共 <strong>' + items.length + '</strong> 场经典现场回顾';
+        }
+      }
+      banner.hidden = false;
+
+      // 歌手专属每日首次访问判断 (同帧弹出，绝不加 setTimeout 延迟)
+      if (!rendered) {
+        rendered = true;
+        var STORAGE_KEY = 'today_history_seen_' + singerId;
+        var lastSeenDate = null;
+        try {
+          lastSeenDate = localStorage.getItem(STORAGE_KEY);
+        } catch (e) {}
+
+        var hasPerfParam = !!(new URLSearchParams(location.search).get('perf'));
+
+        if (!hasPerfParam && (isPreview || lastSeenDate !== todayKey)) {
+          if (!isPreview) {
+            try {
+              localStorage.setItem(STORAGE_KEY, todayKey);
+            } catch (e) {}
+          }
+          openModal();
+        }
+      }
+    }
+
+    if (initialData) {
+      render(initialData);
+    }
+
+    return {
+      update: function (newData) {
+        render(newData);
+      }
+    };
+  }
+
   /** 歌手页数据:标签计数按歌手过滤(仅该歌手),不传 ?singer= 保持全库 */
-  function loadData() {
+  function loadData(metaPromise) {
+    var now = new Date();
+    var m = now.getMonth() + 1;
+    var d = now.getDate();
+    var y = now.getFullYear();
+    var sp = new URLSearchParams(location.search);
+    var paramDate = sp.get('date') || sp.get('today');
+    var isPreview = false;
+    if (paramDate && /^\d{1,2}[-./]\d{1,2}$/.test(paramDate)) {
+      var parts = paramDate.split(/[-./]/);
+      m = parseInt(parts[0], 10);
+      d = parseInt(parts[1], 10);
+      isPreview = true;
+    }
+    var todayKey = y + '-' + String(m).padStart(2, '0') + '-' + String(d).padStart(2, '0');
+    var todayDateText = m + '月' + d + '日';
+    var todayMeta = { m: m, d: d, y: y, todayKey: todayKey, todayDateText: todayDateText, isPreview: isPreview };
+
+    var cachedSingerToday = null;
+    try { cachedSingerToday = JSON.parse(sessionStorage.getItem('today_history_singer_' + singer + '_' + todayKey) || 'null'); } catch (e) {}
+
+    var todayPromise = singer
+      ? fetch('/api/today-in-history?singer=' + encodeURIComponent(singer) + '&month=' + m + '&day=' + d)
+          .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+          .then(function (data) {
+            try { sessionStorage.setItem('today_history_singer_' + singer + '_' + todayKey, JSON.stringify(data)); } catch (e) {}
+            return data;
+          })
+          .catch(function () { return null; })
+      : Promise.resolve(null);
+
+    var todayFastPromise = (cachedSingerToday && cachedSingerToday.items)
+      ? Promise.resolve(cachedSingerToday)
+      : Promise.race([
+          todayPromise,
+          new Promise(function (resolve) { setTimeout(function () { resolve(null); }, 250); })
+        ]);
+
     var perfUrl = singer ? '/api/performances?singer=' + encodeURIComponent(singer) : '/api/performances';
     var tagsUrl = singer ? '/api/tags?singer=' + encodeURIComponent(singer) : '/api/tags';
-    Promise.all([
-      fetch(perfUrl).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }),
-      fetch(tagsUrl).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
-    ]).then(function (results) {
+    var cacheSuffix = singer || '__all__';
+    var perfCacheKey = 'perf_cache_v1_' + cacheSuffix;
+    var perfCacheTsKey = 'perf_cache_ts_v1_' + cacheSuffix;
+    var perfCacheUidKey = 'perf_cache_uid_v1_' + cacheSuffix;
+    var tagsCacheKey = 'tags_cache_v1_' + cacheSuffix;
+    var tagsCacheTsKey = 'tags_cache_ts_v1_' + cacheSuffix;
+    var CACHE_FRESH_MS = 60 * 1000;
+    var cachedUidNow = (window.Auth && typeof Auth.cachedUser === 'function' && Auth.cachedUser() && Auth.cachedUser().id)
+      ? String(Auth.cachedUser().id) : '';
+
+    // 管理员在演出弹窗内快捷删除视频或软删整场演出后,同步内存列表、缓存与地图计数
+    window.addEventListener('dt:perf-deleted', function (ev) {
+      var pid = ev && ev.detail && ev.detail.perfId;
+      if (!pid) return;
+      all = all.filter(function (p) { return p.id !== pid; });
+      try {
+        sessionStorage.removeItem(perfCacheKey);
+        sessionStorage.removeItem(perfCacheTsKey);
+      } catch (e) {}
+      renderMap();
+      recomputeAvailability();
+    });
+    window.addEventListener('dt:perf-link-deleted', function (ev) {
+      var det = ev && ev.detail;
+      if (!det || !det.perfId) return;
+      for (var i = 0; i < all.length; i++) {
+        if (all[i].id === det.perfId) {
+          all[i].links = (all[i].links || []).filter(function (l) { return Number(l.id) !== Number(det.linkId); });
+          if (det.clearedTracks) all[i].tracks = [];
+          break;
+        }
+      }
+      try {
+        sessionStorage.removeItem(perfCacheKey);
+        sessionStorage.removeItem(perfCacheTsKey);
+      } catch (e) {}
+    });
+    var cachedPerf = null;
+    var cachedTags = null;
+    var perfCacheTs = 0;
+    var tagsCacheTs = 0;
+    var perfCacheUid = '';
+    try {
+      cachedPerf = JSON.parse(sessionStorage.getItem(perfCacheKey) || 'null');
+      cachedTags = JSON.parse(sessionStorage.getItem(tagsCacheKey) || 'null');
+      perfCacheTs = Number(sessionStorage.getItem(perfCacheTsKey) || 0);
+      tagsCacheTs = Number(sessionStorage.getItem(tagsCacheTsKey) || 0);
+      perfCacheUid = sessionStorage.getItem(perfCacheUidKey) || '';
+    } catch (e) {}
+
+    var uidMatches = (perfCacheUid === cachedUidNow);
+    var hasWarmCache = uidMatches && Array.isArray(cachedPerf) && cachedTags && Array.isArray(cachedTags.categories);
+    var nowMs = Date.now();
+    var isFreshCache = hasWarmCache &&
+      perfCacheTs > 0 && (nowMs - perfCacheTs) < CACHE_FRESH_MS &&
+      tagsCacheTs > 0 && (nowMs - tagsCacheTs) < CACHE_FRESH_MS;
+
+    // 60 秒新鲜度节流(决策 D2 方案 A): 刚由首页悬停预取或短时间内复访时直接消费本地快照, 不再后台静默打 D1
+    var perfPromise = isFreshCache
+      ? Promise.resolve(cachedPerf)
+      : fetch(perfUrl)
+          .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+          .then(function (data) {
+            try {
+              sessionStorage.setItem(perfCacheKey, JSON.stringify(data));
+              sessionStorage.setItem(perfCacheTsKey, String(Date.now()));
+              sessionStorage.setItem(perfCacheUidKey, cachedUidNow);
+            } catch (e) {}
+            return data;
+          });
+    var tagsPromise = isFreshCache
+      ? Promise.resolve(cachedTags)
+      : fetch(tagsUrl)
+          .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+          .then(function (data) {
+            try {
+              sessionStorage.setItem(tagsCacheKey, JSON.stringify(data));
+              sessionStorage.setItem(tagsCacheTsKey, String(Date.now()));
+            } catch (e) {}
+            return data;
+          });
+
+    var fetchTasks = hasWarmCache
+      ? [Promise.resolve(cachedPerf), Promise.resolve(cachedTags), todayFastPromise]
+      : [perfPromise, tagsPromise, todayFastPromise];
+    if (metaPromise) fetchTasks.push(metaPromise);
+
+    Promise.all(fetchTasks).then(function (results) {
       if (isUnknownSinger) return;
+      if (metaPromise && results[3] === false) return;
       all = results[0] || [];
       tagCatalog = results[1] || { categories: [] };
+      var todayData = results[2] || null;
+
+      // 若命中超过 60s 的旧缓存，后台静默刷新最新数据并更新反应计数/评论计数/收藏态
+      if (hasWarmCache && !isFreshCache) {
+        Promise.all([perfPromise, tagsPromise]).then(function (live) {
+          if (isUnknownSinger) return;
+          var livePerfs = live[0] || [];
+          var liveTags = live[1] || { categories: [] };
+          if (livePerfs.length !== all.length || JSON.stringify(livePerfs.slice(0, 5)) !== JSON.stringify(all.slice(0, 5))) {
+            all = livePerfs;
+            tagCatalog = liveTags;
+            render();
+          } else {
+            all = livePerfs;
+            tagCatalog = liveTags;
+          }
+          if (window.Modal && window.Modal.seedReactionCounts && all.length) {
+            window.Modal.seedReactionCounts(all);
+          }
+          if (window.Modal && window.Modal.prefetchCommentCounts && all.length) {
+            window.Modal.prefetchCommentCounts(all);
+          }
+          if (window.Modal && window.Modal.prefetchFavorites && all.length) {
+            window.Modal.prefetchFavorites(all);
+          }
+        }).catch(function () {});
+      }
+
+      // 同步装载歌手专属那年今日历史回顾（同帧就绪，与地图同时出现）
+      var todayController = null;
+      if (singer) {
+        todayController = mountSingerTodayInHistory(singer, todayData, todayMeta);
+        todayPromise.then(function (liveData) {
+          if (todayController && liveData && liveData.items && (!todayData || !todayData.items)) {
+            todayController.update(liveData);
+          }
+        });
+      }
+
       applyYearDeepLink(); // ?year=YYYY 预置年份标签(buildFilters 之前,勾选态与筛选一次到位)
       init();
-      // 提前整批预取本歌手全部演出的 reaction 计数 → 弹窗打开时反应条与其它 UI 同帧出现
-      if (window.Modal && window.Modal.prefetchReactions && all.length) {
-        window.Modal.prefetchReactions(all.map(function (i) { return i.id; }));
+      // 读优化(决策 D1 方案 A): 公开 reaction_counts 与 comment_count 已随 /api/performances 一次下发,
+      // 此处纯内存同步灌入(0 次额外请求),弹窗打开同帧就绪;登录用户 mine 高亮态在点开城市弹窗时按该城单次拉取。
+      if (window.Modal && window.Modal.seedReactionCounts && all.length) {
+        window.Modal.seedReactionCounts(all);
+      }
+      if (window.Modal && window.Modal.prefetchCommentCounts && all.length) {
+        window.Modal.prefetchCommentCounts(all);
       }
       // 收藏态预热:把数据里 favorited=true 的 id 灌入 _fav(会话内真源;重开弹窗星态一致)
       if (window.Modal && window.Modal.prefetchFavorites && all.length) {
@@ -594,20 +1254,7 @@
       // perf 不存在(被驳回/删除/未过审)或非法值 → no-op:不弹窗、不报错、不改 URL。
       var perfParam = new URLSearchParams(location.search).get('perf');
       if (perfParam) {
-        var perfHit = null;
-        for (var pi = 0; pi < all.length; pi++) {
-          if (all[pi].id === perfParam) { perfHit = all[pi]; break; }
-        }
-        var perfCity = null;
-        if (perfHit) {
-          var cities = groupByCity(all);
-          for (var ci = 0; ci < cities.length; ci++) {
-            if (cities[ci].items.indexOf(perfHit) !== -1) { perfCity = cities[ci]; break; }
-          }
-        }
-        if (perfCity) {
-          window.Modal.open(perfCity, perfHit.id);
-        }
+        openPerformanceById(perfParam);
       }
       // revealMap 由 render 的 onRendered 触发(地图渲染完才一起淡入)
     }).catch(showLoadError);
@@ -637,7 +1284,10 @@
     container.appendChild(bar);
 
     function esc(s) {
-      return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      if (window.Auth && Auth.esc) return Auth.esc(s);
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
 
     function renderChips(intros) {
@@ -714,19 +1364,17 @@
           AppDialog.prompt({
             title: '为 ' + singerObj.name_zh + ' 补充一句话简介',
             message: '请输入简短评价或标签（不超过 10 个字，每人限 1 条）：',
-            placeholder: '如：华语 R&B 教父',
-            confirmText: '提交审核'
+            placeholder: '不超过 10 个字',
+            confirmText: '提交审核',
+            validate: function (val) {
+              var t = String(val || '').trim();
+              if (!t) return '简介内容不能为空';
+              if (t.length > 10) return '简介最多 10 个字，当前 ' + t.length + ' 字';
+            }
           }).then(function (val) {
             if (val === null) return;
             var trimmed = String(val).trim();
-            if (!trimmed) {
-              AppDialog.toast('简介内容不能为空', { type: 'warning' });
-              return;
-            }
-            if (trimmed.length > 10) {
-              AppDialog.toast('简介最多 10 个字，当前 ' + trimmed.length + ' 字', { type: 'error' });
-              return;
-            }
+            if (!trimmed || trimmed.length > 10) return;
             Auth.request('POST', '/api/singer-intros', { singer_id: singerObj.id, content: trimmed })
               .then(function (res) {
                 if (res.ok) {
@@ -743,6 +1391,8 @@
 
   function applySingerMeta(s) {
     if (!s) return;
+    currentSingerMeta = s;
+    if (currentMapMode === 'odyssey') syncMapModeData();
     var nameEl = document.getElementById('singer-name');
     var label = s.name_zh + (s.name_en ? ' · ' + s.name_en : '');
     if (nameEl) {
@@ -790,29 +1440,40 @@
   function loadSingerMeta() {
     // 1) 优先从 sessionStorage 同步提取(若来自首页,零网络即可立即呈现标题与头像,0ms 秒开)
     var cachedList = null;
+    var hasHit = false;
     try { cachedList = JSON.parse(sessionStorage.getItem('all_singers') || 'null'); } catch (e) {}
     if (Array.isArray(cachedList)) {
       var hit = cachedList.filter(function (x) { return x.id === singer; })[0];
-      if (hit) applySingerMeta(hit);
+      if (hit) {
+        applySingerMeta(hit);
+        hasHit = true;
+      }
     }
 
-    // 2) 异步获取或校验最新元数据
-    return fetch('/api/singers').then(function (r) { return r.json(); }).then(function (list) {
+    // 2) 异步获取或校验最新元数据(若已有缓存，不再阻塞 loadData 主流程)
+    var net = fetch('/api/singers').then(function (r) { return r.json(); }).then(function (list) {
+      try { sessionStorage.setItem('all_singers', JSON.stringify(list)); } catch (e) {}
       var s = list.filter(function (x) { return x.id === singer; })[0];
       if (!s) { showSingerNotFound(); return false; }
       applySingerMeta(s);
       return true;
-    }).catch(function () { return true; }); // 歌手列表加载失败 → 仍按原逻辑渲染地图
+    }).catch(function () { return true; });
+    return hasHit ? Promise.resolve(true) : net;
   }
 
   document.addEventListener('DOMContentLoaded', function () {
     if (window.Auth) Auth.renderAuthLink(document.getElementById('auth-link'));
     // 提前开始下载 1MB 的 world.svg,与 /api 请求并行,消除地图"慢一拍"
     if (window.DTMap && window.DTMap.prefetch) window.DTMap.prefetch('/images/world.svg');
-    if (singer) {
-      // 并行请求歌手元信息与演出/标签数据，消灭串行等待瀑布流（提速约 200ms）
-      loadSingerMeta();
-      loadData();
+
+    if (location.pathname.startsWith('/singer/')) {
+      if (!singer) {
+        showSingerNotFound();
+      } else {
+        // 并行请求歌手元信息与演出/标签数据，消灭串行等待瀑布流（提速约 200ms）
+        var metaPromise = loadSingerMeta();
+        loadData(metaPromise);
+      }
     } else {
       loadData();
     }

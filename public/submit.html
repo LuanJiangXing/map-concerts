@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="dark">
 <title>提交演出 · 现场档案馆</title>
 <link rel="icon" href="/favicon.svg">
 <script src="/js/boot.js"></script>
@@ -14,8 +15,9 @@
 <nav class="topnav"><div class="wrap">
   <a class="topnav__brand" href="/">现场档案馆</a>
   <span class="topnav__links">
-    <a href="/submit">提交演出</a>
-    <a href="/my-submissions">我的提交</a>
+    <a href="/#recent-updates">最新收录</a>
+    <a href="/submit" data-auth-only>提交演出</a>
+    <a href="/my-submissions" data-auth-only>我的提交</a>
     <span id="auth-link"></span>
     <button type="button" id="theme-toggle" class="theme-toggle" aria-label="切换到日间主题" aria-pressed="false" title="切换到日间主题"><svg class="theme-toggle__sun" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg><svg class="theme-toggle__moon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></button>
   </span>
@@ -27,7 +29,7 @@
   <p class="page-hint" id="submit-hint">填写演出信息，提交后进入审核。</p>
   <div id="auth-gate"></div>
 
-  <form id="submit-form" hidden>
+  <form id="submit-form" hidden novalidate>
     <!-- 提交步骤指引 (方案 A) -->
     <nav class="submit-steps" id="submit-steps" aria-label="提交步骤">
       <button type="button" class="submit-step active" data-step="1">
@@ -85,7 +87,7 @@
             <label class="field"><span>标题 *</span><input id="f-title" class="input" maxlength="50" required></label>
           </div>
           <div class="sf-row sf-row--meta">
-            <label class="field"><span>年份 *</span><input id="f-year" class="input" type="number" min="1900" max="2100" required></label>
+            <label class="field"><span>年份</span><input id="f-year" class="input" type="number" min="1900" max="2100"></label>
             <label class="field"><span>日期</span><input id="f-date" class="input" maxlength="20" placeholder="2022-02-22"></label>
             <label class="field"><span>形式 *</span>
               <select id="f-type" class="input" required>
@@ -94,11 +96,11 @@
               </select>
             </label>
             <label class="field"><span>场馆</span><input id="f-venue" class="input" maxlength="20"></label>
-            <label class="field"><span>城市 *</span>
-              <input id="f-city" class="input" list="city-datalist" maxlength="50" required>
+            <label class="field"><span>城市</span>
+              <input id="f-city" class="input" list="city-datalist" maxlength="50">
             </label>
-            <label class="field"><span>纬度</span><input id="f-lat" class="input" type="number" step="any" required></label>
-            <label class="field"><span>经度</span><input id="f-lng" class="input" type="number" step="any" required></label>
+            <label class="field"><span>纬度</span><input id="f-lat" class="input" type="number" step="any"></label>
+            <label class="field"><span>经度</span><input id="f-lng" class="input" type="number" step="any"></label>
           </div>
           <label class="field field--wide"><span>备注</span><textarea id="f-note" class="input" rows="3" maxlength="500"></textarea></label>
         </div>
@@ -123,8 +125,8 @@
           <div class="field field--wide">
             <textarea id="f-songs" class="input" rows="2" aria-label="歌曲"
                    placeholder="歌名（顿号或换行分隔）"></textarea>
-            <p id="songs-timeline-hint" class="field-hint" hidden style="margin-top:6px;font-size:0.85em;color:var(--accent,#d35400);">
-              检测到歌单包含时间轴，可在「视频链接」勾选「整场长视频」导入。
+            <p id="songs-timeline-hint" class="field-hint field-hint--accent" hidden>
+              检测到歌单包含时间轴，可在上方「视频来源」勾选「整场长视频」导入。
             </p>
           </div>
           <div class="song-pick">
@@ -171,15 +173,15 @@
   </div>
 </div>
 
-<script src="/js/auth.js"></script>
-<script src="/js/icons.js"></script>
-<script src="/js/dialog.js"></script>
-<script src="/js/track-time.js"></script>
-<script src="/js/modal.js"></script>
-<script src="/js/portrait-upload.js"></script>
-<script src="/js/singer-request.js"></script>
-<script src="/js/submit.js"></script>
-<script src="/js/analytics.js"></script>
-<script src="/js/theme.js"></script>
+<script defer src="/js/auth.js"></script>
+<script defer src="/js/icons.js"></script>
+<script defer src="/js/dialog.js"></script>
+<script defer src="/js/track-time.js"></script>
+<script defer src="/js/modal.js"></script>
+<script defer src="/js/portrait-upload.js"></script>
+<script defer src="/js/singer-request.js"></script>
+<script defer src="/js/submit.js?v=20261128c"></script>
+<script defer src="/js/analytics.js"></script>
+<script defer src="/js/theme.js"></script>
 </body>
 </html>

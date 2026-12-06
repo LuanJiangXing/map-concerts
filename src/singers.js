@@ -54,6 +54,45 @@ async function nextSortOrder(env) {
   return (m == null ? -1 : Number(m)) + 1;
 }
 
+/** 复用核心:校验字段 + 入驻去重 + 生成唯一 slug + INSERT singers + 收口同名 pending 请求。
+ *  供 ① POST /api/singers(审核页直建)、② POST /api/singer-requests(admin 直通)、③ PATCH /api/singer-requests/:id(批准) 共用。 */
+async function createSingerEntity(env, input) {
+  const nameZh = str(input.name_zh, 30, '中文名');
+  const nameEn = str(input.name_en, 30, '英文名');
+  const portrait = str(input.portrait, 200, '大头照 URL');
+  const intro = str(input.intro, 200, '简介');
+  if (!nameZh) throw new HttpError(400, '中文名必填');
+  if (!nameEn) throw new HttpError(400, '英文名必填');
+  if (!portrait) throw new HttpError(400, '大头照必填(可上传图片或填 URL)');
+  if (!isValidPortraitOrPath(portrait)) throw new HttpError(400, '大头照需为 http(s):// 链接或站内 /uploads 路径');
+
+  const { results: dup } = await env.DB.prepare('SELECT id FROM singers WHERE name_zh = ?').bind(nameZh).all();
+  if (dup[0]) throw new HttpError(409, '该歌手已入驻');
+
+  let base;
+  const rawSlug = String(input.slug || '').trim().toLowerCase();
+  if (rawSlug) {
+    if (!/^[a-z0-9][a-z0-9-]{0,59}$/.test(rawSlug)) throw new HttpError(400, 'slug 限小写字母/数字/连字符,≤60 字符');
+    base = rawSlug;
+  } else {
+    base = makeSlug(nameEn);
+  }
+  const singerId = await uniqueSingerId(env, base);
+  const sortOrder = await nextSortOrder(env);
+  const active = (input.active === 0 || input.active === false) ? 0 : 1;
+
+  await env.DB.prepare(
+    'INSERT INTO singers (id, name_zh, name_en, portrait, intro, sort_order, active) VALUES (?,?,?,?,?,?,?)'
+  ).bind(singerId, nameZh, nameEn, portrait, intro, sortOrder, active).run();
+
+  // 若此前有他人的同名 pending 请求,一并标记 approved 收口,不留孤儿待审项
+  await env.DB.prepare(
+    "UPDATE singer_requests SET status = 'approved', reviewed_at = ? WHERE name_zh = ? AND status = 'pending'"
+  ).bind(nowStr(), nameZh).run();
+
+  return { singerId, sortOrder, active };
+}
+
 async function requireAdminAuthed(request, env) {
   const user = await requireAdmin(request, env);
   if (!(await isAdminAuthed(request, env, user.id))) throw new HttpError(403, '需先输入审核密码解锁');
@@ -65,32 +104,44 @@ async function handlePublicSingers(request, env, url) {
   const admin = url.searchParams.get('admin') === '1';
   if (admin) await requireAdminAuthed(request, env);
 
+  // 读优化(v17): 合并原「按歌手 LEFT JOIN 统计(N×全表)」与「年份聚合(全表)」为:
+  //   1) 查 singers 目录(~6 行);
+  //   2) 单次扫描 performances 按 (singer, year, city) 聚合,在内存中同时算出 performance_count / city_count / year_counts,
+  //   消除 6×967=5,994 行重复扫描。
   const qSingers = env.DB.prepare(
-    `SELECT s.id, s.name_zh, s.name_en, s.sort_order, s.portrait, s.intro, s.active,
-            COUNT(p.id) AS performance_count,
-            COUNT(DISTINCT p.city) AS city_count
-     FROM singers s
-     LEFT JOIN performances p ON p.singer = s.id AND p.status = 'approved' AND p.is_deleted = 0
-     ${admin ? '' : 'WHERE s.active = 1'}
-     GROUP BY s.id
-     ORDER BY s.sort_order, s.id`
+    `SELECT id, name_zh, name_en, sort_order, portrait, intro, active
+     FROM singers
+     ${admin ? '' : 'WHERE active = 1'}
+     ORDER BY sort_order, id`
   );
 
-  // 年份场次聚合:单次往返聚合各歌手演出年份计数,供首页头版年份条直接秒级渲染,免除拉取全量 /api/performances
-  const qYears = env.DB.prepare(
-    `SELECT singer, year, COUNT(*) AS count
-     FROM performances
-     WHERE status = 'approved' AND is_deleted = 0 AND year IS NOT NULL AND year != ''
-     GROUP BY singer, year`
+  const qStats = env.DB.prepare(
+    `SELECT p.singer, p.year, p.city, COUNT(*) AS cnt
+     FROM performances p
+     ${admin ? '' : 'JOIN singers s ON s.id = p.singer AND s.active = 1'}
+     WHERE p.status = 'approved' AND p.is_deleted = 0
+     GROUP BY p.singer, p.year, p.city`
   );
 
-  const [singersRes, yearsRes] = await env.DB.batch([qSingers, qYears]);
+  const [singersRes, statsRes] = await env.DB.batch([qSingers, qStats]);
   const results = singersRes.results || [];
-  const yearRows = yearsRes.results || [];
+  const statRows = statsRes.results || [];
+  const perfCountMap = {};
+  const citySetMap = {};
   const yearMap = {};
-  for (const r of yearRows) {
-    if (!yearMap[r.singer]) yearMap[r.singer] = {};
-    yearMap[r.singer][r.year] = Number(r.count);
+  for (const r of statRows) {
+    const sid = r.singer;
+    const cnt = Number(r.cnt) || 0;
+    perfCountMap[sid] = (perfCountMap[sid] || 0) + cnt;
+    if (r.city && String(r.city).trim()) {
+      if (!citySetMap[sid]) citySetMap[sid] = new Set();
+      citySetMap[sid].add(String(r.city).trim());
+    }
+    const y = Number(r.year);
+    if (Number.isInteger(y) && y >= 1900 && y <= 2100) {
+      if (!yearMap[sid]) yearMap[sid] = {};
+      yearMap[sid][y] = (yearMap[sid][y] || 0) + cnt;
+    }
   }
 
   return json(results.map((r) => ({
@@ -101,18 +152,29 @@ async function handlePublicSingers(request, env, url) {
     intro: r.intro || '',
     sort_order: Number(r.sort_order) || 0,
     active: !!r.active,
-    performance_count: Number(r.performance_count),
-    city_count: Number(r.city_count),
+    performance_count: perfCountMap[r.id] || 0,
+    city_count: citySetMap[r.id] ? citySetMap[r.id].size : 0,
     year_counts: yearMap[r.id] || {},
-  })));
+  })), 200, admin ? { 'Cache-Control': 'private, no-store' } : {});
 }
 
-/* ---------- POST /api/singer-requests(登录+CSRF+限流+校验+去重) ---------- */
+/* ---------- POST /api/singer-requests(登录+CSRF+限流+校验+去重;admin 直通创建) ---------- */
 async function handleCreateRequest(request, env, user) {
   csrfCheck(request);
-  await checkRateLimit(env, 'sreq:' + user.id, 'singer_request', 600, 10);
-  await checkRateLimit(env, 'sreq:' + user.id, 'singer_request_day', 86400, 5);
+  const isAdmin = user.role === 'admin';
+  if (isAdmin) {
+    await checkRateLimit(env, 'tag:' + user.id, 'tag_edit', 60, 120);
+  } else {
+    await checkRateLimit(env, 'sreq:' + user.id, 'singer_request', 600, 10);
+    await checkRateLimit(env, 'sreq:' + user.id, 'singer_request_day', 86400, 5);
+  }
   const body = await readBody(request);
+
+  // admin 发起新增歌手 → 复用 createSingerEntity 直接建档生效,不留待审自批
+  if (isAdmin) {
+    const { singerId, active } = await createSingerEntity(env, body);
+    return json({ ok: true, status: 'approved', singer_id: singerId, active }, 201);
+  }
 
   const nameZh = str(body.name_zh, 30, '中文名');
   const nameEn = str(body.name_en, 30, '英文名');
@@ -193,26 +255,14 @@ async function handleRequestAction(request, env, user, id) {
   if (req.status !== 'pending') throw new HttpError(400, '仅待审请求可操作');
 
   if (action === 'approve') {
-    // 复查入驻去重(可能已被另一请求批准建了同名歌手)
-    const { results: dup } = await env.DB.prepare('SELECT id FROM singers WHERE name_zh = ?').bind(req.name_zh).all();
-    if (dup[0]) throw new HttpError(409, '该歌手已入驻');
-
-    // URL id(slug):默认按英文名自动生成;审批时可选传入 body.slug 覆盖(前端确认层)。
-    // 约束小写字母/数字/连字符;纯中文英文名自动生成会兜底 'singer',故前端要求必填,
-    // 后端收到空 slug 时回退自动生成(避免手工调用 API 卡死)。
-    let base;
-    const raw = String(body.slug || '').trim().toLowerCase();
-    if (raw) {
-      if (!/^[a-z0-9][a-z0-9-]{0,59}$/.test(raw)) throw new HttpError(400, 'slug 限小写字母/数字/连字符,≤60 字符');
-      base = raw;
-    } else {
-      base = makeSlug(req.name_en);
-    }
-    const singerId = await uniqueSingerId(env, base);
-    const sortOrder = await nextSortOrder(env);
-    await env.DB.prepare(
-      'INSERT INTO singers (id, name_zh, name_en, portrait, intro, sort_order, active) VALUES (?,?,?,?,?,?,1)'
-    ).bind(singerId, req.name_zh, req.name_en, req.portrait, req.intro || '', sortOrder).run();
+    const { singerId } = await createSingerEntity(env, {
+      name_zh: req.name_zh,
+      name_en: req.name_en,
+      portrait: req.portrait,
+      intro: req.intro || '',
+      slug: body.slug,
+      active: 1,
+    });
     await env.DB.prepare("UPDATE singer_requests SET status = 'approved', reviewed_at = ? WHERE id = ?")
       .bind(nowStr(), id).run();
     return json({ ok: true, action: 'approved', singer_id: singerId });
@@ -317,6 +367,16 @@ export async function handleSingers(request, env, url) {
 
   if (method === 'GET' && pathname === '/api/singers') {
     return handlePublicSingers(request, env, url);
+  }
+
+  // POST /api/singers(审核页「+ 新增歌手」直接建档,复用 createSingerEntity)
+  if (method === 'POST' && pathname === '/api/singers') {
+    const user = await requireAdminAuthed(request, env);
+    csrfCheck(request);
+    await checkRateLimit(env, 'tag:' + user.id, 'tag_edit', 60, 120);
+    const body = await readBody(request);
+    const { singerId, active } = await createSingerEntity(env, body);
+    return json({ ok: true, status: 'approved', singer_id: singerId, active }, 201);
   }
 
   const m = pathname.match(/^\/api\/singers\/([^/]+)$/);

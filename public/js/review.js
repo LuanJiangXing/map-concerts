@@ -11,15 +11,24 @@
   var avatarSrc = Auth.avatarSrc;
 
   var current = 'submissions'; // 顶层模块:submissions | users | tags | singers | stats | analytics | audit
-  var statusSel = 'pending';   // 「演出提交」栏目下当前状态列表:pending/rejected/approved/trash
+  var statusSel = 'pending';   // 「演出提交」栏目下当前状态列表:pending/rejected/approved/flagged/trash
   var statusSinger = '';       // 「演出提交」栏目歌手筛选('' = 全部)
+  var searchQuery = '';        // 「演出提交」当前生效的搜索词(trimmed)
+  var searchQueryRaw = '';     // 搜索原文(用于空态回显,避免回显归一化小写词)
+  var PAGE_SIZE = 50;
+  var listState = { items: [], total: 0, offset: 0, hasMore: false, loadingMore: false };
+  var countsState = { by_status: {}, by_singer: {}, singer_total: 0 };
+  var listReqSeq = 0;
+  var listAbort = null;
+  var countsReqSeq = 0;
+  var singersList = [];        // 缓存全量歌手列表 [{id, name_zh, name_en, active}]
   var tagCache = {}; // 目录缓存:key = 歌手 slug(''=全库);v6 歌曲身份=(歌手,歌名),故按歌手分桶
   var songFilterSinger = ''; // 标签管理「歌曲」区块当前筛选歌手(reload/改名后保留选择)
   var songSearchKeyword = ''; // 标签管理「歌曲」区块当前搜索词
   var me = null; // 当前登录 admin(/api/auth/me,含 super_admin 标记)
   var singerApproveOverlay = null;   // 批准确认层(预览 URL + 可编辑 slug)
   var approveExistingIds = {};       // 已入驻 singer id → 冲突提示(打开确认层时拉取)
-  /** 待审核批量选择:batchSel = {id:true}。checkbox 用 .review-item__checkbox,
+  /** 全 5 态演出批量选择:batchSel = {id:true}。checkbox 用 .review-item__checkbox,
    *  与标签提案的 .review-item__tag-checkbox 隔离,互不串选。 */
   var batchSel = {};
 
@@ -33,6 +42,7 @@
     bar.hidden = !ids.length;
     var c = document.getElementById('review-batch-count');
     if (c) c.textContent = ids.length + ' 条已选';
+    if (ids.length) renderBatchActions();
   }
   function syncSelAll() {
     var sa = document.getElementById('review-selall-cb');
@@ -54,7 +64,49 @@
     if (bar) bar.hidden = true;
     var sa = document.getElementById('review-selall-cb');
     if (sa) { sa.checked = false; sa.indeterminate = false; }
+    Array.prototype.forEach.call(document.querySelectorAll('#review-list .review-item__checkbox'), function (cb) {
+      cb.checked = false;
+    });
     setSelAllVisible(false);
+  }
+
+  /** 按当前状态渲染底部批量操作按钮组 */
+  var _lastBatchStatus = null;
+  function renderBatchActions() {
+    var host = document.getElementById('review-batch-actions');
+    if (!host || _lastBatchStatus === statusSel) return;
+    _lastBatchStatus = statusSel;
+    var specs = [];
+    if (statusSel === 'pending') {
+      specs = [
+        { op: 'approve', label: '通过所选', cls: 'btn btn--sm' },
+        { op: 'reject', label: '驳回所选', cls: 'btn btn--ghost btn--sm review-batch-bar__ghost' },
+        { op: 'delete', label: '删除所选', cls: 'btn btn--sm review-batch-bar__danger' }
+      ];
+    } else if (statusSel === 'approved' || statusSel === 'rejected') {
+      specs = [
+        { op: 'delete', label: '删除所选', cls: 'btn btn--sm review-batch-bar__danger' }
+      ];
+    } else if (statusSel === 'trash') {
+      specs = [
+        { op: 'restore', label: '恢复所选', cls: 'btn btn--sm' },
+        { op: 'purge', label: '彻底删除所选', cls: 'btn btn--sm review-batch-bar__danger' }
+      ];
+    } else if (statusSel === 'flagged') {
+      specs = [
+        { op: 'resolve', label: '标记已解决', cls: 'btn btn--sm' },
+        { op: 'dismiss', label: '忽略所选', cls: 'btn btn--ghost btn--sm review-batch-bar__ghost' }
+      ];
+    }
+    host.innerHTML = '';
+    specs.forEach(function (sp) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = sp.cls;
+      b.textContent = sp.label;
+      b.setAttribute('data-batch-op', sp.op);
+      host.appendChild(b);
+    });
   }
 
   /** 醒目的错误状态展示 (如服务器错误 / 网络异常) */
@@ -77,91 +129,336 @@
       if (btn) btn.addEventListener('click', retryFn);
     }
   }
-  /** 输密码期间就开始拉数据(geoguide 模式):页面解析即预拉默认 tab + 标签目录;
-   *  失败(未解锁)自动清除,解锁后 load() 里兜底重拉。key 用完整 status 便于按 tab 复用 */
-  var _preload = {};
 
-  function preloadNow() {
-    // 非 2xx(未解锁 401/403)视为失败并清 key,解锁后 load() 会兜底重拉
-    _preload['review:pending'] = fetch('/api/review?status=pending')
-      .then(function (r) { if (!r.ok) throw 0; return r.json(); })
-      .catch(function () { delete _preload['review:pending']; });
-    _preload['tags'] = fetch('/api/tags')
-      .then(function (r) { if (!r.ok) throw 0; return r.json(); })
-      .catch(function () { delete _preload['tags']; });
-  }
-
-  /** 目录(含歌手作用域):singer 给定时后端只把「歌曲」类别收窄为该歌手,非歌曲类别全量。
-   *  缓存按歌手分桶;'' 走预加载(输密码期间已拉全量目录)。 */
+  /** 目录(含歌手作用域):singer 给定时后端只把「歌曲」类别收窄为该歌手,非歌曲类别全量。 */
   function loadCatalog(singer) {
     var key = singer || '';
     if (tagCache[key] && tagCache[key].categories.length) return Promise.resolve(tagCache[key]);
-    if (!key) {
-      var cached = _preload['tags'];
-      if (cached) {
-        delete _preload['tags'];
-        return Promise.resolve(cached).then(function (d) {
-          tagCache[''] = d || { categories: [] };
-          return tagCache[''];
-        });
-      }
-    }
-    var url = '/api/tags' + (key ? '?singer=' + encodeURIComponent(key) : '');
+    var url = '/api/tags?admin=1' + (key ? '&singer=' + encodeURIComponent(key) : '');
     return fetch(url).then(function (r) { return r.json(); }).then(function (d) {
       tagCache[key] = d || { categories: [] };
       return tagCache[key];
     }).catch(function () { return { categories: [] }; });
   }
 
-  /** 歌手列表(审核后台 admin=1 全量),供歌曲筛选 / 新增歌曲归属选择复用 */
+  /** 歌手列表(审核后台 admin=1 全量),供歌手分类条 / 歌曲筛选 / 新增歌曲归属选择复用 */
   var _singersCache = null;
   function loadSingersBrief() {
     if (_singersCache) return _singersCache;
-    _singersCache = fetch('/api/singers?admin=1').then(function (r) { return r.json(); })
+    _singersCache = fetch('/api/singers?admin=1&_=' + Date.now(), { cache: 'no-store' }).then(function (r) { return r.json(); })
       .then(function (d) {
         var arr = Array.isArray(d) ? d : (d && Array.isArray(d.list) ? d.list : []);
-        return arr.map(function (s) { return { id: s.id, name_zh: s.name_zh || '', name_en: s.name_en || '' }; });
+        singersList = arr.map(function (s) {
+          return { id: s.id, name_zh: s.name_zh || '', name_en: s.name_en || '', active: s.active !== false && s.active !== 0 };
+        });
+        return singersList;
       })
-      .catch(function () { return []; });
+      .catch(function () { singersList = []; return []; });
     return _singersCache;
   }
 
-  /** 填充「演出提交」栏目歌手筛选下拉(仅填一次;reload 清缓存后仍保留已选状态) */
-  var _singerFilterReady = false;
-  function ensureSingerFilter() {
-    var sel = document.getElementById('review-singer');
-    if (!sel || _singerFilterReady) return;
-    _singerFilterReady = true;
-    loadSingersBrief().then(function (list) {
-      var cur = statusSinger;
-      sel.innerHTML = '<option value="">全部歌手</option>';
-      var found = false;
-      list.forEach(function (s) {
-        if (s.id === cur) found = true;
-        var o = document.createElement('option');
-        o.value = s.id;
-        o.textContent = s.name_zh + (s.name_en ? ' (' + s.name_en + ')' : '');
-        sel.appendChild(o);
-      });
-      if (cur && !found) { // 歌手可能已停用,但列表里仍有其演出 → 保留该选择
-        var o = document.createElement('option');
-        o.value = cur; o.textContent = cur;
-        sel.appendChild(o);
-      }
-      sel.value = cur || '';
+  /** 拉取 5 态 + 当前状态按歌手分组计数 */
+  function fetchCounts(st, sg) {
+    var seq = ++countsReqSeq;
+    var url = '/api/review/counts?status=' + encodeURIComponent(st || statusSel) +
+      (sg ? '&singer=' + encodeURIComponent(sg) : '') +
+      '&_=' + Date.now();
+    return fetch(url, { cache: 'no-store' })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function (d) {
+        if (seq !== countsReqSeq) return countsState;
+        if (d && d.by_status) {
+          countsState = {
+            by_status: d.by_status || {},
+            by_singer: d.by_singer || {},
+            singer_total: Number(d.singer_total || 0)
+          };
+        }
+        return countsState;
+      })
+      .catch(function () { return countsState; });
+  }
+
+  /** 静默校准计数(单条/批量操作后不闪屏、不碰列表 DOM) */
+  function refreshCountsQuietly() {
+    if (current !== 'submissions') return;
+    fetchCounts(statusSel, statusSinger).then(function () {
+      if (current !== 'submissions') return;
+      renderStatusCounts();
+      renderSingerBar();
     });
   }
 
-  /** 目录 CRUD 后重载:先清缓存强制刷新 /api/tags,再重绘当前模块 */
+  /** 更新状态分段按钮上的数字徽标(仅「演出提交」栏目显示) */
+  function renderStatusCounts() {
+    var show = (current === 'submissions');
+    Array.prototype.forEach.call(document.querySelectorAll('#review-status [data-count-status]'), function (el) {
+      var st = el.getAttribute('data-count-status');
+      if (!show || countsState.by_status[st] == null) {
+        el.hidden = true;
+        return;
+      }
+      el.textContent = String(countsState.by_status[st]);
+      el.hidden = false;
+    });
+  }
+
+  /** 渲染歌手分类胶囊条(submissions 显示当前状态各歌手计数;intros 仅显示歌手名) */
+  function renderSingerBar() {
+    var bar = document.getElementById('review-singer-bar');
+    if (!bar) return;
+    var showCounts = (current === 'submissions');
+    var cur = statusSinger || '';
+    var bySinger = countsState.by_singer || {};
+    var frag = document.createDocumentFragment();
+
+    function makeChip(id, label, count, inactive) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'review-singer-chip' + (cur === id ? ' active' : '') + (inactive ? ' review-singer-chip--inactive' : '');
+      b.setAttribute('data-singer', id);
+      b.setAttribute('aria-pressed', cur === id ? 'true' : 'false');
+      if (inactive) b.title = label + '（未公开）';
+      var nameSpan = document.createElement('span');
+      nameSpan.textContent = label + (inactive ? ' · 未公开' : '');
+      b.appendChild(nameSpan);
+      if (showCounts && count != null) {
+        var cntSpan = document.createElement('span');
+        cntSpan.className = 'review-singer-chip__count';
+        cntSpan.textContent = String(count);
+        b.appendChild(cntSpan);
+      }
+      return b;
+    }
+
+    frag.appendChild(makeChip('', '全部歌手', showCounts ? countsState.singer_total : null, false));
+    var found = !cur;
+    singersList.forEach(function (s) {
+      if (s.id === cur) found = true;
+      var cnt = showCounts ? Number(bySinger[s.id] || 0) : null;
+      frag.appendChild(makeChip(s.id, s.name_zh || s.id, cnt, !s.active));
+    });
+    if (cur && !found) {
+      frag.appendChild(makeChip(cur, cur, showCounts ? Number(bySinger[cur] || 0) : null, true));
+    }
+    bar.innerHTML = '';
+    bar.appendChild(frag);
+  }
+
+  /** 更新工具栏计数文案与底部「加载更多」按钮 */
+  function updateListMetaAndPager() {
+    var metaEl = document.getElementById('review-list-meta');
+    var pagerEl = document.getElementById('review-pager');
+    var moreBtn = document.getElementById('review-load-more');
+    var isSub = (current === 'submissions');
+    if (!isSub) {
+      if (metaEl) metaEl.hidden = true;
+      if (pagerEl) pagerEl.hidden = true;
+      return;
+    }
+    var loaded = listState.items.length;
+    var total = listState.total;
+    if (metaEl) {
+      if (total > 0 || searchQuery) {
+        metaEl.textContent = searchQuery
+          ? ('匹配 ' + total + ' 条' + (loaded < total ? '（已加载 ' + loaded + ' 条）' : ''))
+          : ('共 ' + total + ' 条' + (loaded < total ? '，已加载 ' + loaded + ' 条' : ''));
+        metaEl.hidden = false;
+      } else {
+        metaEl.hidden = true;
+      }
+    }
+    if (pagerEl && moreBtn) {
+      if (listState.hasMore && total > loaded) {
+        var rest = total - loaded;
+        moreBtn.textContent = listState.loadingMore ? '加载中…' : ('加载更多（剩余 ' + rest + ' 条）');
+        moreBtn.disabled = !!listState.loadingMore;
+        pagerEl.hidden = false;
+      } else {
+        pagerEl.hidden = true;
+      }
+    }
+  }
+
+  /** 兼容旧调用点:仅用于标签/歌曲目录 CRUD 后重载当前视图 */
   function reload() {
     tagCache = {};
     _singersCache = null;
     load();
   }
 
+  /** 构造单张用户卡片(支持封禁/解封/改角色后原地替换,不闪屏) */
+  function buildUserCard(u) {
+    var card = document.createElement('div');
+    card.className = 'list-card user-card';
+    card.setAttribute('data-user-id', String(u.id));
+    var head = document.createElement('div');
+    head.className = 'list-card__head user-card__head';
+
+    var userIdent = document.createElement('div');
+    userIdent.className = 'user-card__identity';
+
+    if (u.is_owner) {
+      var ownerBadge = document.createElement('span');
+      ownerBadge.className = 'role-owner';
+      ownerBadge.textContent = '站主';
+      ownerBadge.title = '站点创始人,角色不可修改';
+      userIdent.appendChild(ownerBadge);
+    }
+    if (u.role === 'banned') {
+      var bannedBadge = document.createElement('span');
+      bannedBadge.className = 'role-banned-badge';
+      bannedBadge.textContent = '已封禁';
+      userIdent.appendChild(bannedBadge);
+    }
+    var title = document.createElement('span');
+    title.className = 'list-card__title user-card__title';
+    title.textContent = u.username;
+    title.title = u.username;
+    userIdent.appendChild(title);
+    head.appendChild(userIdent);
+
+    if (u.role !== 'banned') {
+      head.appendChild(roleSwitch(u.role === 'admin' ? 'admin' : 'user',
+        !!(me && me.super_admin && !u.is_owner && u.id !== me.id), u, card));
+    }
+    card.appendChild(head);
+
+    var m1 = document.createElement('div');
+    m1.className = 'list-card__meta user-card__created';
+    m1.textContent = '注册于 ' + (u.created_at || '').slice(0, 10);
+    card.appendChild(m1);
+
+    var m2 = document.createElement('div');
+    m2.className = 'list-card__meta user-card__stats';
+    m2.innerHTML = '提交: 通过 <span class="user-card__stat--approved">' + (u.approved || 0) + '</span> · 待审 <span class="user-card__stat--pending">' + (u.pending || 0) + '</span> · 驳回 <span class="user-card__stat--rejected">' + (u.rejected || 0) + '</span>';
+    card.appendChild(m2);
+
+    var canManage = !u.is_owner && (!me || u.id !== me.id) && (me && (me.super_admin || u.role !== 'admin'));
+    if (canManage) {
+      var act = document.createElement('div');
+      act.className = 'list-card__actions list-card__actions--user';
+
+      if (u.role === 'banned') {
+        var unbanBtn = document.createElement('button');
+        unbanBtn.type = 'button';
+        unbanBtn.className = 'ghost-icon-btn';
+        unbanBtn.title = '解除该用户的封禁状态(允许登录)';
+        unbanBtn.setAttribute('aria-label', '解封用户');
+        unbanBtn.innerHTML = window.Icons ? Icons.get('restore') : '解封';
+        unbanBtn.addEventListener('click', function () {
+          var doUnban = function () {
+            unbanBtn.disabled = true;
+            Auth.request('PATCH', '/api/users/' + encodeURIComponent(u.id), { role: 'user' }).then(function (res) {
+              if (!res.ok) {
+                unbanBtn.disabled = false;
+                if (window.AppDialog) AppDialog.toast((res.data && res.data.error) || '解封失败', { type: 'error' });
+                return;
+              }
+              u.role = 'user';
+              card.replaceWith(buildUserCard(u));
+              if (window.AppDialog) AppDialog.toast('用户「' + u.username + '」已解封', { type: 'success' });
+            }).catch(function () {
+              unbanBtn.disabled = false;
+              if (window.AppDialog) AppDialog.toast('网络错误，请重试', { type: 'error' });
+            });
+          };
+          if (window.AppDialog) {
+            AppDialog.confirm({
+              message: '确定要解封用户「' + u.username + '」吗？',
+              confirmText: '解封'
+            }).then(function (ok) { if (ok) doUnban(); });
+          }
+        });
+        act.appendChild(unbanBtn);
+      } else {
+        var banBtn = document.createElement('button');
+        banBtn.type = 'button';
+        banBtn.className = 'ghost-icon-btn ghost-icon-btn--danger';
+        banBtn.title = '封禁该用户(使其无法登录并立即踢出会话)';
+        banBtn.setAttribute('aria-label', '封禁用户');
+        banBtn.innerHTML = window.Icons ? Icons.get('ban') : '封禁';
+        banBtn.addEventListener('click', function () {
+          var warn = u.role === 'admin' ? '【警告】该用户为管理员！\n\n' : '';
+          var banMsg = warn + '确定要封禁用户「' + u.username + '」吗？\n\n封禁后该用户将立即被下线且无法登录。';
+          var doBan = function () {
+            banBtn.disabled = true;
+            Auth.request('PATCH', '/api/users/' + encodeURIComponent(u.id), { role: 'banned' }).then(function (res) {
+              if (!res.ok) {
+                banBtn.disabled = false;
+                if (window.AppDialog) AppDialog.toast((res.data && res.data.error) || '封禁失败', { type: 'error' });
+                return;
+              }
+              u.role = 'banned';
+              card.replaceWith(buildUserCard(u));
+              if (window.AppDialog) AppDialog.toast('用户「' + u.username + '」已被封禁', { type: 'info' });
+            }).catch(function () {
+              banBtn.disabled = false;
+              if (window.AppDialog) AppDialog.toast('网络错误，请重试', { type: 'error' });
+            });
+          };
+          if (window.AppDialog) {
+            AppDialog.confirm({
+              message: banMsg,
+              confirmText: '确认封禁',
+              danger: true
+            }).then(function (ok) { if (ok) doBan(); });
+          }
+        });
+        act.appendChild(banBtn);
+      }
+
+      var delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'ghost-icon-btn ghost-icon-btn--danger';
+      delBtn.title = '彻底删除该用户(清理其待审提交与会话,不可撤销)';
+      delBtn.setAttribute('aria-label', '彻底删除用户');
+      delBtn.innerHTML = window.Icons ? Icons.get('delete') : '删除';
+      delBtn.addEventListener('click', function () {
+        var warn = u.role === 'admin' ? '【警告】该用户为管理员！\n\n' : '';
+        var promptMsg = warn + '确定要彻底删除用户「' + u.username + '」吗？\n\n' +
+          '• 该操作不可撤销!\n' +
+          '• 该用户的会话、收藏、未通过提交等将被彻底清理。\n' +
+          '• 若该用户有已通过的公开演出,演出将保留但提交者置空。';
+        var doDelUser = function () {
+          delBtn.disabled = true;
+          Auth.request('DELETE', '/api/users/' + encodeURIComponent(u.id)).then(function (res) {
+            if (!res.ok) {
+              delBtn.disabled = false;
+              if (window.AppDialog) AppDialog.toast((res.data && res.data.error) || '删除失败', { type: 'error' });
+              return;
+            }
+            var parent = card.parentNode;
+            card.remove();
+            if (parent && !parent.querySelector('.user-card')) {
+              parent.innerHTML = '<p class="empty">暂无注册用户。</p>';
+            }
+            if (window.AppDialog) AppDialog.toast('用户「' + u.username + '」已被彻底删除', { type: 'info' });
+          }).catch(function () {
+            delBtn.disabled = false;
+            if (window.AppDialog) AppDialog.toast('网络错误，请重试', { type: 'error' });
+          });
+        };
+        if (window.AppDialog) {
+          AppDialog.confirm({
+            message: promptMsg,
+            confirmText: '彻底删除用户',
+            danger: true
+          }).then(function (ok) { if (ok) doDelUser(); });
+        }
+      });
+      act.appendChild(delBtn);
+
+      card.appendChild(act);
+    }
+
+    return card;
+  }
+
   function loadUsers(box) {
     box.innerHTML = '<p class="empty">加载中…</p>';
-    Auth.request('GET', '/api/users').then(function (r) {
+    return Auth.request('GET', '/api/users').then(function (r) {
+      if (current !== 'users') return;
       if (!r.ok) {
         renderError(box, (r.data && r.data.error) || '用户列表加载失败', function () { loadUsers(box); });
         return;
@@ -169,190 +466,17 @@
       var list = r.data || [];
       box.innerHTML = '';
       if (!list.length) { box.innerHTML = '<p class="empty">暂无注册用户。</p>'; return; }
-      list.forEach(function (u) {
-        var card = document.createElement('div');
-        card.className = 'list-card user-card';
-        var head = document.createElement('div');
-        head.className = 'list-card__head user-card__head';
-
-        var userIdent = document.createElement('div');
-        userIdent.className = 'user-card__identity';
-
-        if (u.is_owner) {
-          var ownerBadge = document.createElement('span');
-          ownerBadge.className = 'role-owner';
-          ownerBadge.textContent = '站主';
-          ownerBadge.title = '站点创始人,角色不可修改';
-          userIdent.appendChild(ownerBadge);
-        }
-        if (u.role === 'banned') {
-          var bannedBadge = document.createElement('span');
-          bannedBadge.className = 'role-banned-badge';
-          bannedBadge.textContent = '已封禁';
-          userIdent.appendChild(bannedBadge);
-        }
-        var title = document.createElement('span');
-        title.className = 'list-card__title user-card__title';
-        title.textContent = u.username;
-        title.title = u.username;
-        userIdent.appendChild(title);
-        head.appendChild(userIdent);
-
-        // 角色分段控件(user | admin,照 geoguide):全列表可见当前角色;
-        // 仅 site owner 可点另一段切换他人,自/owner 行为只读;被封禁用户不展示角色分段
-        if (u.role !== 'banned') {
-          head.appendChild(roleSwitch(u.role === 'admin' ? 'admin' : 'user',
-            !!(me && me.super_admin && !u.is_owner && u.id !== me.id), u));
-        }
-        card.appendChild(head);
-
-        var m1 = document.createElement('div');
-        m1.className = 'list-card__meta user-card__created';
-        m1.textContent = '注册于 ' + (u.created_at || '').slice(0, 10);
-        card.appendChild(m1);
-
-        var m2 = document.createElement('div');
-        m2.className = 'list-card__meta user-card__stats';
-        m2.innerHTML = '提交: 通过 <span class="user-card__stat--approved">' + (u.approved || 0) + '</span> · 待审 <span class="user-card__stat--pending">' + (u.pending || 0) + '</span> · 驳回 <span class="user-card__stat--rejected">' + (u.rejected || 0) + '</span>';
-        card.appendChild(m2);
-
-        // 操作按钮:封禁/解封 与 删除用户(纯矢量图案化,无文字/无边框/无常态底色,高对比危险色防融为一体)
-        // 守卫:不可操作站主、不可操作自己;非 super_admin 不可操作其他 admin
-        var canManage = !u.is_owner && (!me || u.id !== me.id) && (me && (me.super_admin || u.role !== 'admin'));
-        if (canManage) {
-          var act = document.createElement('div');
-          act.className = 'list-card__actions list-card__actions--user';
-
-          if (u.role === 'banned') {
-            var unbanBtn = document.createElement('button');
-            unbanBtn.type = 'button';
-            unbanBtn.className = 'ghost-icon-btn';
-            unbanBtn.title = '解除该用户的封禁状态(允许登录)';
-            unbanBtn.setAttribute('aria-label', '解封用户');
-            unbanBtn.innerHTML = window.Icons ? Icons.get('restore') : '解封';
-            unbanBtn.addEventListener('click', function () {
-              var doUnban = function () {
-                unbanBtn.disabled = true;
-                Auth.request('PATCH', '/api/users/' + encodeURIComponent(u.id), { role: 'user' }).then(function (res) {
-                  if (!res.ok) {
-                    if (window.AppDialog) AppDialog.alert((res.data && res.data.error) || '解封失败', { title: '操作失败' });
-                    else alert((res.data && res.data.error) || '解封失败');
-                  } else if (window.AppDialog) {
-                    AppDialog.toast('用户「' + u.username + '」已解封', { type: 'success' });
-                  }
-                  load();
-                }).catch(function () {
-                  if (window.AppDialog) AppDialog.alert('网络错误,请重试');
-                  else alert('网络错误,请重试');
-                  load();
-                });
-              };
-              if (window.AppDialog) {
-                AppDialog.confirm({
-                  title: '解封用户',
-                  message: '确定要解封用户「' + u.username + '」吗？',
-                  confirmText: '解封'
-                }).then(function (ok) { if (ok) doUnban(); });
-              } else if (confirm('确定要解封用户「' + u.username + '」吗?')) {
-                doUnban();
-              }
-            });
-            act.appendChild(unbanBtn);
-          } else {
-            var banBtn = document.createElement('button');
-            banBtn.type = 'button';
-            banBtn.className = 'ghost-icon-btn ghost-icon-btn--danger';
-            banBtn.title = '封禁该用户(使其无法登录并立即踢出会话)';
-            banBtn.setAttribute('aria-label', '封禁用户');
-            banBtn.innerHTML = window.Icons ? Icons.get('ban') : '封禁';
-            banBtn.addEventListener('click', function () {
-              var warn = u.role === 'admin' ? '【警告】该用户为管理员！\n\n' : '';
-              var banMsg = warn + '确定要封禁用户「' + u.username + '」吗？\n\n封禁后该用户将立即被下线且无法登录。';
-              var doBan = function () {
-                banBtn.disabled = true;
-                Auth.request('PATCH', '/api/users/' + encodeURIComponent(u.id), { role: 'banned' }).then(function (res) {
-                  if (!res.ok) {
-                    if (window.AppDialog) AppDialog.alert((res.data && res.data.error) || '封禁失败', { title: '操作失败' });
-                    else alert((res.data && res.data.error) || '封禁失败');
-                  } else if (window.AppDialog) {
-                    AppDialog.toast('用户「' + u.username + '」已被封禁', { type: 'info' });
-                  }
-                  load();
-                }).catch(function () {
-                  if (window.AppDialog) AppDialog.alert('网络错误,请重试');
-                  else alert('网络错误,请重试');
-                  load();
-                });
-              };
-              if (window.AppDialog) {
-                AppDialog.confirm({
-                  title: '封禁用户确认',
-                  message: banMsg,
-                  confirmText: '确认封禁',
-                  danger: true
-                }).then(function (ok) { if (ok) doBan(); });
-              } else if (confirm(banMsg)) {
-                doBan();
-              }
-            });
-            act.appendChild(banBtn);
-          }
-
-          var delBtn = document.createElement('button');
-          delBtn.type = 'button';
-          delBtn.className = 'ghost-icon-btn ghost-icon-btn--danger';
-          delBtn.title = '彻底删除该用户(清理其待审提交与会话,不可撤销)';
-          delBtn.setAttribute('aria-label', '彻底删除用户');
-          delBtn.innerHTML = window.Icons ? Icons.get('delete') : '删除';
-          delBtn.addEventListener('click', function () {
-            var warn = u.role === 'admin' ? '【警告】该用户为管理员！\n\n' : '';
-            var promptMsg = warn + '确定要彻底删除用户「' + u.username + '」吗？\n\n' +
-              '• 该操作不可撤销!\n' +
-              '• 该用户的会话、收藏、未通过提交等将被彻底清理。\n' +
-              '• 若该用户有已通过的公开演出,演出将保留但提交者置空。';
-            var doDelUser = function () {
-              delBtn.disabled = true;
-              Auth.request('DELETE', '/api/users/' + encodeURIComponent(u.id)).then(function (res) {
-                if (!res.ok) {
-                  if (window.AppDialog) AppDialog.alert((res.data && res.data.error) || '删除失败', { title: '操作失败' });
-                  else alert((res.data && res.data.error) || '删除失败');
-                } else if (window.AppDialog) {
-                  AppDialog.toast('用户「' + u.username + '」已被彻底删除', { type: 'info' });
-                }
-                load();
-              }).catch(function () {
-                if (window.AppDialog) AppDialog.alert('网络错误,请重试');
-                else alert('网络错误,请重试');
-                load();
-              });
-            };
-            if (window.AppDialog) {
-              AppDialog.confirm({
-                title: '彻底删除用户确认',
-                message: promptMsg,
-                confirmText: '彻底删除用户',
-                danger: true
-              }).then(function (ok) { if (ok) doDelUser(); });
-            } else if (confirm(promptMsg)) {
-              doDelUser();
-            }
-          });
-          act.appendChild(delBtn);
-
-          card.appendChild(act);
-        }
-
-        box.appendChild(card);
-      });
+      var frag = document.createDocumentFragment();
+      list.forEach(function (u) { frag.appendChild(buildUserCard(u)); });
+      box.appendChild(frag);
     }).catch(function () {
+      if (current !== 'users') return;
       renderError(box, '用户列表加载失败，请检查网络或重新登录', function () { loadUsers(box); });
     });
   }
 
-  /** 角色分段控件(user | admin,照 geoguide):active 段 = 当前角色,所有人可见。
-   *  interactive=false 整组只读(展示当前角色);interactive=true(仅 site owner 用于他人)
-   *  点另一段即切换,后端仍校验(不能改自己/owner/最后一个 admin)。 */
-  function roleSwitch(activeRole, interactive, u) {
+  /** 角色分段控件(user | admin,照 geoguide):active 段 = 当前角色,所有人可见。 */
+  function roleSwitch(activeRole, interactive, u, cardEl) {
     var g = document.createElement('div');
     g.className = 'role-switch' + (interactive ? '' : ' role-switch--static');
     g.setAttribute('role', 'group');
@@ -377,30 +501,28 @@
             ? '确定将「' + u.username + '」的角色提升为 admin 吗？\n\nadmin 可进入审核后台进行管理。'
             : '确定将「' + u.username + '」的角色降级为 user 吗？\n\n降级后该用户将无法再访问审核后台。';
           var doRole = function () {
-            g.querySelectorAll('button').forEach(function (x) { x.disabled = true; });
+            var btns = g.querySelectorAll('button');
+            btns.forEach(function (x) { x.disabled = true; });
             Auth.request('PATCH', '/api/users/' + encodeURIComponent(u.id), { role: r }).then(function (res) {
               if (!res.ok) {
-                if (window.AppDialog) AppDialog.alert((res.data && res.data.error) || '操作失败', { title: '操作失败' });
-                else alert((res.data && res.data.error) || '操作失败');
-              } else if (window.AppDialog) {
-                AppDialog.toast('用户身份已更新为 ' + r, { type: 'success' });
+                btns.forEach(function (x) { x.disabled = false; });
+                if (window.AppDialog) AppDialog.toast((res.data && res.data.error) || '操作失败', { type: 'error' });
+                return;
               }
-              load(); // 成功/失败都重载(失败也还原按钮)
+              u.role = r;
+              if (cardEl && cardEl.parentNode) cardEl.replaceWith(buildUserCard(u));
+              if (window.AppDialog) AppDialog.toast('用户身份已更新为 ' + r, { type: 'success' });
             }).catch(function () {
-              if (window.AppDialog) AppDialog.alert('网络错误,请重试');
-              else alert('网络错误,请重试');
-              load();
+              btns.forEach(function (x) { x.disabled = false; });
+              if (window.AppDialog) AppDialog.toast('网络错误，请重试', { type: 'error' });
             });
           };
           if (window.AppDialog) {
             AppDialog.confirm({
-              title: '修改用户身份',
               message: msg,
               confirmText: '确认修改',
               danger: !promote
             }).then(function (ok) { if (ok) doRole(); });
-          } else if (confirm(msg)) {
-            doRole();
           }
         });
       }
@@ -417,12 +539,7 @@
 
   /* ---------- 审计(admin 对用户角色变更,仿 geoguide Audit Log) ---------- */
   function fmtAuditTime(ts) {
-    if (!ts) return '';
-    // 存储为 UTC 'YYYY-MM-DD HH:MM:SS',补 Z 转本地展示
-    var d = new Date(String(ts).replace(' ', 'T') + 'Z');
-    if (isNaN(d)) return ts;
-    function p(n) { return (n < 10 ? '0' : '') + n; }
-    return (d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+    return window.Auth && Auth.fmtUtcLocal ? Auth.fmtUtcLocal(ts) : String(ts || '');
   }
 
   function loadAudit(box) {
@@ -460,6 +577,17 @@
           tx.innerHTML = '<b>' + actor + '</b> 将 <b>' + target + '</b> 提升为 ' + roleChipHtml('admin');
         } else if (isUser) {
           tx.innerHTML = '<b>' + actor + '</b> 将 <b>' + target + '</b> 设为 ' + roleChipHtml('user');
+        } else if (e.action === 'admin_delete_link') {
+          var linkInfo = '';
+          try {
+            var parsed = JSON.parse(e.detail || '{}');
+            linkInfo = (parsed.label ? '「' + parsed.label + '」' : '') + (parsed.url ? ' (' + parsed.url + ')' : '') + (parsed.performance_id ? ' @ ' + parsed.performance_id : '');
+          } catch (err) { linkInfo = e.detail || ''; }
+          tx.innerHTML = '<b>' + actor + '</b> 删除了视频链接 <b>' + Auth.esc(linkInfo || '(未知)') + '</b>';
+        } else if (e.action === 'admin_delete_perf') {
+          tx.innerHTML = '<b>' + actor + '</b> 将演出 <b>' + Auth.esc(e.detail || '') + '</b> 移入回收站';
+        } else if (e.action === 'admin_restore_perf') {
+          tx.innerHTML = '<b>' + actor + '</b> 从回收站恢复了演出 <b>' + Auth.esc(e.detail || '') + '</b>';
         } else {
           tx.innerHTML = '<b>' + actor + '</b> 对 <b>' + target + '</b> 执行了 ' + Auth.esc(e.action);
         }
@@ -501,11 +629,72 @@
     return h ? h + ':' + p(m) + ':' + p(s) : p(m) + ':' + p(s);
   }
 
+  /** 演出提交列表原地移除已处理卡片(单条或批量),不闪屏、不跳顶,同步计数与分页状态 */
+  function removeCardsInPlace(ids, opts) {
+    opts = opts || {};
+    var idSet = {};
+    (ids || []).forEach(function (x) { idSet[String(x)] = true; });
+    var box = document.getElementById('review-list');
+    var removedCount = 0;
+    if (box) {
+      Array.prototype.slice.call(box.querySelectorAll('[data-card-id]')).forEach(function (el) {
+        var cid = el.getAttribute('data-card-id');
+        if (idSet[cid]) {
+          el.remove();
+          removedCount++;
+        }
+      });
+    }
+    // 同步内存列表与勾选态
+    listState.items = listState.items.filter(function (it) { return !idSet[String(it.id)]; });
+    Object.keys(idSet).forEach(function (k) { delete batchSel[k]; });
+    var dec = removedCount || (ids ? ids.length : 0);
+    listState.total = Math.max(0, listState.total - dec);
+    listState.offset = listState.items.length;
+
+    // 乐观更新本地状态/歌手计数徽标,并静默向后端校准
+    if (countsState.by_status && countsState.by_status[statusSel] != null) {
+      countsState.by_status[statusSel] = Math.max(0, Number(countsState.by_status[statusSel]) - dec);
+    }
+    if (statusSinger && countsState.by_singer && countsState.by_singer[statusSinger] != null) {
+      countsState.by_singer[statusSinger] = Math.max(0, Number(countsState.by_singer[statusSinger]) - dec);
+    }
+    if (!statusSinger && countsState.singer_total != null) {
+      countsState.singer_total = Math.max(0, Number(countsState.singer_total) - dec);
+    }
+    renderStatusCounts();
+    renderSingerBar();
+
+    syncSelAll();
+    updateBatchBar();
+    updateListMetaAndPager();
+
+    // 若当前页已全部删空:有后续分页则静默补拉下一页;否则显示空态
+    if (box && listState.items.length === 0) {
+      if (listState.hasMore && !opts.noRefill) {
+        loadList(statusSel, box, { append: true, quiet: true });
+      } else {
+        setSelAllVisible(false);
+        box.innerHTML = '<p class="empty">' + emptyListText(statusSel) + '</p>';
+      }
+    }
+    refreshCountsQuietly();
+  }
+
+  function emptyListText(status) {
+    if (searchQueryRaw) {
+      return '没有匹配「' + Auth.esc(searchQueryRaw) + '」的' + (status === 'flagged' ? '问题反馈' : '条目') + '。';
+    }
+    return status === 'flagged' ? '暂无待处理的问题反馈。' : '该状态暂无条目。';
+  }
+
   function buildCard(p, box) {
     var card = document.createElement('div');
     card.className = 'list-card';
+    card.setAttribute('data-card-id', String(p.id));
     var links = (p.links || []).map(function (l) {
-      return '<a class="mini-link" href="' + Auth.esc(l.url) + '" target="_blank" rel="noopener noreferrer">' + Auth.esc(l.label) + (l.is_full ? ' 〔整场〕' : '') + '</a>';
+      var href = Auth.safeHttpUrl ? Auth.safeHttpUrl(l.url) : '';
+      return '<a class="mini-link" href="' + Auth.esc(href) + '" target="_blank" rel="noopener noreferrer">' + Auth.esc(l.label) + (l.is_full ? ' 〔整场〕' : '') + '</a>';
     }).join('');
     // 歌曲 chip 折进「曲目 · N 首」下拉,其余非自动标签仍平铺 —— 卡片变短(R7)
     var spl = splitChips(p);
@@ -517,7 +706,8 @@
     var tracks = '';
     if (p.tracks && p.tracks.length) {
       var trackChips = p.tracks.map(function (t) {
-        return '<span class="tag-chip static">' + Auth.esc(fmtSec(t.seconds)) + ' ' + Auth.esc(t.name) + '</span>';
+        var pt = (t.part && Number(t.part) > 1) ? ('P' + t.part + ' ') : '';
+        return '<span class="tag-chip static">' + Auth.esc(pt + fmtSec(t.seconds)) + ' ' + Auth.esc(t.name) + '</span>';
       }).join('');
       tracks = '<details class="list-card__tracks-fold"><summary>逐曲时间 · ' + p.tracks.length + ' 首</summary>' +
         '<div class="list-card__tracks-scroll">' + trackChips + '</div></details>';
@@ -563,20 +753,37 @@
                 '<button type="button" class="ghost-icon-btn ghost-icon-btn--danger" data-act="purge" data-id="' + Auth.esc(p.id) + '" title="彻底删除" aria-label="彻底删除">' +
                   (window.Icons ? Icons.get('delete') : '彻底删除') + '</button>';
     }
-    var chk = statusSel === 'pending'
-      ? '<input type="checkbox" class="review-item__checkbox" data-id="' + Auth.esc(p.id) + '" aria-label="选择此条批量操作">'
-      : '';
+    var creditBits = [];
+    if (p.is_draft) {
+      if (p.submitter) {
+        creditBits.push('<span class="list-card__submitter" title="草稿修订人">🛠️ 修订人 @' + Auth.esc(p.submitter) + '</span>');
+      }
+      if (p.original_submitter) {
+        creditBits.push('<span class="list-card__submitter list-card__submitter--orig" title="原条目首发者">原首发 @' + Auth.esc(p.original_submitter) + '</span>');
+      }
+    } else {
+      var firstSub = p.submitted_by || p.submitter;
+      if (firstSub) {
+        creditBits.push('<span class="list-card__submitter" title="首位提交创建者">首发 @' + Auth.esc(firstSub) + '</span>');
+      }
+      var editors = (p.editors || []).filter(function (n) { return n && n !== firstSub; });
+      if (editors.length) {
+        creditBits.push('<span class="list-card__editors" title="参与修改并通过">🛠️ 修订: ' + editors.map(function (n) { return '@' + Auth.esc(n); }).join('、') + '</span>');
+      }
+    }
+    var checkedAttr = batchSel[String(p.id)] ? ' checked' : '';
+    var chk = '<input type="checkbox" class="review-item__checkbox" data-id="' + Auth.esc(p.id) + '"' + checkedAttr + ' aria-label="选择此条批量操作">';
     card.innerHTML =
       '<div class="list-card__head">' +
         '<div class="list-card__head-left">' +
           chk +
           (p.is_draft ? '<span class="status status--draft">草稿修改</span>' : '') +
-          (p.submitter ? ' <span class="list-card__submitter" title="提交人: ' + Auth.esc(p.submitter) + '">by ' + Auth.esc(p.submitter) + '</span>' : '') +
+          (creditBits.length ? ' ' + creditBits.join(' ') : '') +
         '</div>' +
-        '<span class="list-card__year">' + Auth.esc(p.year) + '</span>' +
+        '<span class="list-card__year">' + Auth.esc(p.year || '年份待考') + '</span>' +
       '</div>' +
       '<div class="list-card__title">' + Auth.esc(p.title) + '</div>' +
-      '<div class="list-card__meta">' + Auth.esc(p.city) + (p.venue ? ' · ' + Auth.esc(p.venue) : '') + (p.type ? ' <span class="badge-type" data-type="' + Auth.esc(p.type) + '">' + Auth.esc(p.type) + '</span>' : '') + '</div>' +
+      '<div class="list-card__meta">' + Auth.esc(p.city || '地点待考') + (p.venue ? ' · ' + Auth.esc(p.venue) : '') + (p.type ? ' <span class="badge-type" data-type="' + Auth.esc(p.type) + '">' + Auth.esc(p.type) + '</span>' : '') + '</div>' +
       (p.is_draft ? '<div class="list-card__draft-origin" title="修改目标: ' + Auth.esc(p.original_title || '') + (p.original_city ? ' (' + Auth.esc(p.original_city) + ')' : '') + '">' +
         '<span class="list-card__draft-arrow">↳</span> <span class="list-card__draft-text">' + Auth.esc(p.original_title || '') + (p.original_city ? ' · ' + Auth.esc(p.original_city) : '') + '</span>' +
       '</div>' : '') +
@@ -589,7 +796,7 @@
       (tracks ? tracks : '') +
       '<div class="list-card__actions">' + actions + (sub ? '<span class="list-card__actions-sub">' + sub + '</span>' : '') + '</div>' +
       '<div class="perf-tag-editor" data-for="' + Auth.esc(p.id) + '" hidden></div>';
-    box.appendChild(card);
+    if (box) box.appendChild(card);
 
     Array.prototype.forEach.call(card.querySelectorAll('[data-act]'), function (btn) {
       btn.addEventListener('click', function () {
@@ -609,40 +816,45 @@
           if (act === 'reject') {
             var doReject = function (reason) {
               if (reason === null) return;
+              btn.disabled = true;
               var body = { action: 'reject', reject_reason: reason || '未说明' };
               Auth.request('PATCH', base, body).then(function (r) {
                 if (r.ok) {
                   if (window.AppDialog) AppDialog.toast('已驳回该条提交', { type: 'info' });
-                  load();
+                  removeCardsInPlace([id]);
                 } else {
-                  if (window.AppDialog) AppDialog.alert(r.data.error || '操作失败', { title: '操作失败' });
-                  else alert(r.data.error || '操作失败');
+                  btn.disabled = false;
+                  if (window.AppDialog) AppDialog.toast((r.data && r.data.error) || '操作失败', { type: 'error' });
                 }
+              }).catch(function () {
+                btn.disabled = false;
+                if (window.AppDialog) AppDialog.toast('网络错误，请重试', { type: 'error' });
               });
             };
             if (window.AppDialog) {
               AppDialog.prompt({
-                title: '驳回提交',
                 message: '请输入驳回原因，将反馈给提交者：',
                 placeholder: '如：视频链接已失效，或演出时间场馆不准确...',
                 multiline: true,
                 confirmText: '确认驳回',
                 danger: true
               }).then(doReject);
-            } else {
-              doReject(prompt('驳回原因:'));
             }
             return;
           }
           // act === 'approve'
+          btn.disabled = true;
           Auth.request('PATCH', base, { action: 'approve' }).then(function (r) {
             if (r.ok) {
               if (window.AppDialog) AppDialog.toast('已审核通过并入库', { type: 'success' });
-              load();
+              removeCardsInPlace([id]);
             } else {
-              if (window.AppDialog) AppDialog.alert(r.data.error || '操作失败', { title: '操作失败' });
-              else alert(r.data.error || '操作失败');
+              btn.disabled = false;
+              if (window.AppDialog) AppDialog.toast((r.data && r.data.error) || '操作失败', { type: 'error' });
             }
+          }).catch(function () {
+            btn.disabled = false;
+            if (window.AppDialog) AppDialog.toast('网络错误，请重试', { type: 'error' });
           });
           return;
         }
@@ -651,7 +863,7 @@
         var isDanger = false;
         if (act === 'del') {
           dlgTitle = '移入回收站';
-          msg = '删除「' + p.title + '」(' + p.city + ')? 该条将下架进回收站, 7 天内可恢复, 逾期自动彻底清除。';
+          msg = '删除「' + p.title + '」(' + (p.city || '地点待考') + ')? 该条将下架进回收站, 7 天内可恢复, 逾期自动彻底清除。';
           isDanger = true;
         } else if (act === 'restore') {
           dlgTitle = '恢复提交';
@@ -662,26 +874,27 @@
           isDanger = true;
         }
         var doAction = function () {
+          btn.disabled = true;
           var req = act === 'del' ? Auth.request('DELETE', base) : Auth.request('POST', base + '/' + act, {});
           req.then(function (r) {
             if (r.ok) {
               if (window.AppDialog) AppDialog.toast(act === 'del' ? '已移入回收站' : (act === 'restore' ? '已恢复' : '已彻底删除'), { type: 'info' });
-              load();
+              removeCardsInPlace([id]);
             } else {
-              if (window.AppDialog) AppDialog.alert(r.data.error || '操作失败', { title: '操作失败' });
-              else alert(r.data.error || '操作失败');
+              btn.disabled = false;
+              if (window.AppDialog) AppDialog.toast((r.data && r.data.error) || '操作失败', { type: 'error' });
             }
+          }).catch(function () {
+            btn.disabled = false;
+            if (window.AppDialog) AppDialog.toast('网络错误，请重试', { type: 'error' });
           });
         };
         if (window.AppDialog && msg) {
           AppDialog.confirm({
-            title: dlgTitle,
             message: msg,
             confirmText: dlgTitle,
             danger: isDanger
           }).then(function (ok) { if (ok) doAction(); });
-        } else if (msg && confirm(msg)) {
-          doAction();
         }
       });
     });
@@ -700,40 +913,275 @@
         updateBatchBar();
       });
     }
+    return card;
   }
 
-  function loadList(status, box) {
-    box.innerHTML = '<p class="empty">加载中…</p>';
-    var p;
-    // 预载仅覆盖「待审核·全部歌手」默认视图;带歌手筛选或其它状态走强制新拉
-    if (!statusSinger && _preload['review:' + status]) { p = Promise.resolve(_preload['review:' + status]); delete _preload['review:' + status]; }
-    else {
-      // 刷新按钮/手动切换:强制新拉(缓存破坏)
-      p = fetch('/api/review?status=' + encodeURIComponent(status) +
-          (statusSinger ? '&singer=' + encodeURIComponent(statusSinger) : '') +
-          '&_=' + Date.now(), { cache: 'no-store' })
-        .then(function (r) { return r.json(); });
-    }
-    p.then(function (list) {
-      if (!Array.isArray(list)) {
-        renderError(box, (list && list.error) || '演出列表加载失败', function () { loadList(status, box); });
-        setSelAllVisible(false);
-        updateBatchBar();
-        return;
+  /* ---------- Flagged 问题反馈卡片 (支持多选批量处理 + 原地无闪移除) ---------- */
+  function buildFlaggedCard(issue, box) {
+    var card = document.createElement('article');
+    card.className = 'list-card list-card--flagged';
+    card.setAttribute('data-card-id', String(issue.id));
+    var perf = issue.perf || {};
+    var targetPerfId = String(perf.id || issue.performance_id);
+    card.setAttribute('data-perf-id', targetPerfId);
+
+    var isBroken = issue.issue_type === 'broken_link';
+    var typeBadge = isBroken
+      ? '<span class="status status--flagged-link">链接失效</span>'
+      : '<span class="status status--flagged-other">问题反馈</span>';
+
+    var link = issue.link;
+    var linkSectionHtml = '';
+    if (isBroken) {
+      if (link && link.url) {
+        var safeFlaggedUrl = Auth.safeHttpUrl ? Auth.safeHttpUrl(link.url) : '';
+        linkSectionHtml = '<div class="flagged-detail-box">' +
+          '<div class="flagged-detail-box__label"><strong>失效链接:</strong> <span>' + Auth.esc(link.label || '未命名链接') + '</span></div>' +
+          '<a href="' + Auth.esc(safeFlaggedUrl) + '" target="_blank" rel="noopener noreferrer" class="btn btn--ghost btn--sm">测试链接 ↗</a>' +
+        '</div>';
+      } else {
+        linkSectionHtml = '<div class="flagged-detail-box flagged-detail-box--empty">' +
+          '<strong>失效链接:</strong> 提交者未指定具体链接（或全部失效）' +
+        '</div>';
       }
+    }
+
+    var commentSectionHtml = '';
+    if (issue.comment) {
+      commentSectionHtml = '<div class="flagged-comment">' +
+        '<div class="flagged-comment__label">用户留言：</div>' +
+        '<div class="flagged-comment__text">' + Auth.esc(issue.comment) + '</div>' +
+      '</div>';
+    }
+
+    var editDraftHref = '/submit?draft=' + encodeURIComponent(targetPerfId) +
+      (perf.singer ? '&singer=' + encodeURIComponent(perf.singer) : '');
+
+    var viewPerfHref = '/singer/' + encodeURIComponent(perf.singer || 'david-tao') + '?perf=' + encodeURIComponent(targetPerfId);
+    var checkedAttr = batchSel[String(issue.id)] ? ' checked' : '';
+
+    card.innerHTML =
+      '<div class="list-card__head">' +
+        '<div class="list-card__head-left">' +
+          '<input type="checkbox" class="review-item__checkbox" data-id="' + Auth.esc(String(issue.id)) + '"' + checkedAttr + ' aria-label="选择此条反馈批量操作">' +
+          typeBadge +
+          '<span class="list-card__submitter" title="反馈人">by ' + Auth.esc(issue.reporter_name) + '</span>' +
+          '<span class="list-card__time">' + Auth.esc(fmtAuditTime(issue.created_at)) + '</span>' +
+        '</div>' +
+        '<span class="list-card__year">' + Auth.esc(perf.year || '年份待考') + '</span>' +
+      '</div>' +
+      '<div class="list-card__body">' +
+        '<h3 class="list-card__title list-card__title--flagged">' +
+          '<a href="' + viewPerfHref + '" target="_blank" rel="noopener noreferrer" class="list-card__title-link">' + Auth.esc(perf.title || issue.performance_id) + ' ↗</a>' +
+          (perf.city ? ' <span class="list-card__city">' + Auth.esc(perf.city) + (perf.date ? ' · ' + Auth.esc(perf.date) : '') + '</span>' : '') +
+        '</h3>' +
+        linkSectionHtml +
+        commentSectionHtml +
+      '</div>' +
+      '<div class="list-card__foot">' +
+        '<div class="list-card__actions">' +
+          '<button type="button" class="btn btn--sm" data-act="resolve-issue" data-id="' + issue.id + '">标记已解决</button>' +
+          '<button type="button" class="btn btn--ghost btn--sm" data-act="dismiss-issue" data-id="' + issue.id + '">忽略</button>' +
+        '</div>' +
+        '<div class="list-card__sub-actions">' +
+          '<a href="' + editDraftHref + '" target="_blank" rel="noopener noreferrer" class="ghost-icon-btn" title="去修改此演出" aria-label="修改">' +
+            (window.Icons ? Icons.get('edit') : '修改') + '</a>' +
+          '<button type="button" class="ghost-icon-btn ghost-icon-btn--danger" data-act="del-perf" data-perf-id="' + Auth.esc(targetPerfId) + '" data-perf-title="' + Auth.esc(perf.title || '') + '" title="移入回收站" aria-label="移入回收站">' +
+            (window.Icons ? Icons.get('delete') : '删除') + '</button>' +
+        '</div>' +
+      '</div>';
+
+    var resolveBtn = card.querySelector('[data-act="resolve-issue"]');
+    var dismissBtn = card.querySelector('[data-act="dismiss-issue"]');
+    var delPerfBtn = card.querySelector('[data-act="del-perf"]');
+
+    function doIssueAction(btnEl, action, successMsg) {
+      if (btnEl) btnEl.disabled = true;
+      Auth.request('PATCH', '/api/review/issues/' + issue.id, { action: action }).then(function (r) {
+        if (r.ok) {
+          if (window.AppDialog) AppDialog.toast(successMsg, { type: 'success' });
+          removeCardsInPlace([String(issue.id)]);
+        } else {
+          if (btnEl) btnEl.disabled = false;
+          if (window.AppDialog) AppDialog.toast((r.data && r.data.error) || '操作失败', { type: 'error' });
+        }
+      }).catch(function () {
+        if (btnEl) btnEl.disabled = false;
+        if (window.AppDialog) AppDialog.toast('网络错误，请重试', { type: 'error' });
+      });
+    }
+
+    if (resolveBtn) {
+      resolveBtn.addEventListener('click', function () {
+        doIssueAction(resolveBtn, 'resolve', '已标记为解决');
+      });
+    }
+    if (dismissBtn) {
+      dismissBtn.addEventListener('click', function () {
+        doIssueAction(dismissBtn, 'dismiss', '已忽略此条反馈');
+      });
+    }
+    if (delPerfBtn) {
+      delPerfBtn.addEventListener('click', function () {
+        var pid = delPerfBtn.getAttribute('data-perf-id');
+        var ptitle = delPerfBtn.getAttribute('data-perf-title') || pid;
+        var msg = '删除「' + ptitle + '」? 该条将下架进回收站, 7 天内可恢复。';
+        if (window.AppDialog) {
+          AppDialog.confirm({
+            message: msg,
+            confirmText: '移入回收站',
+            danger: true
+          }).then(function (ok) {
+            if (!ok) return;
+            delPerfBtn.disabled = true;
+            Auth.request('DELETE', '/api/review/' + encodeURIComponent(pid)).then(function (r) {
+              if (r.ok) {
+                AppDialog.toast('已移入回收站', { type: 'info' });
+                // 同步移除该演出名下的全部待处理反馈卡片
+                var relatedIds = listState.items
+                  .filter(function (it) { return String((it.perf && it.perf.id) || it.performance_id) === String(pid); })
+                  .map(function (it) { return String(it.id); });
+                if (!relatedIds.length) relatedIds = [String(issue.id)];
+                removeCardsInPlace(relatedIds);
+              } else {
+                delPerfBtn.disabled = false;
+                AppDialog.toast((r.data && r.data.error) || '操作失败', { type: 'error' });
+              }
+            }).catch(function () {
+              delPerfBtn.disabled = false;
+              AppDialog.toast('网络错误，请重试', { type: 'error' });
+            });
+          });
+        }
+      });
+    }
+
+    var chkEl = card.querySelector('.review-item__checkbox');
+    if (chkEl) {
+      chkEl.addEventListener('change', function () {
+        var id = chkEl.getAttribute('data-id');
+        if (chkEl.checked) batchSel[id] = true; else delete batchSel[id];
+        syncSelAll();
+        updateBatchBar();
+      });
+    }
+
+    if (box) box.appendChild(card);
+    return card;
+  }
+
+  /** 拉取分页演出/Flagged 列表(带 AbortController 竞态保护) */
+  function fetchReviewPage(opts) {
+    opts = opts || {};
+    var st = opts.status || statusSel;
+    var sg = opts.singer != null ? opts.singer : statusSinger;
+    var q = opts.q != null ? opts.q : searchQuery;
+    var offset = opts.offset || 0;
+    var limit = opts.limit || PAGE_SIZE;
+    var url = '/api/review?status=' + encodeURIComponent(st) +
+      (sg ? '&singer=' + encodeURIComponent(sg) : '') +
+      (q ? '&q=' + encodeURIComponent(q) : '') +
+      '&paged=1&limit=' + limit + '&offset=' + offset +
+      '&_=' + Date.now();
+    var fetchOpts = { cache: 'no-store' };
+    if (opts.signal) fetchOpts.signal = opts.signal;
+    return fetch(url, fetchOpts).then(function (r) {
+      return r.json().then(function (d) {
+        if (!r.ok) throw new Error((d && d.error) || ('HTTP ' + r.status));
+        return d;
+      });
+    });
+  }
+
+  /** 将分页响应渲染到 #review-list(支持首屏/重置与追加模式) */
+  function renderReviewPage(status, data, box, append) {
+    var items = Array.isArray(data) ? data : (data && Array.isArray(data.items) ? data.items : null);
+    if (!items) {
+      renderError(box, (data && data.error) || '演出列表加载失败', function () { loadList(status, box); });
+      setSelAllVisible(false);
+      updateBatchBar();
+      updateListMetaAndPager();
+      return;
+    }
+    var total = (data && typeof data.total === 'number') ? data.total : items.length;
+    var hasMore = !!(data && data.has_more);
+
+    if (!append) {
       box.innerHTML = '';
       batchSel = {};
-      if (!list.length) {
-        box.innerHTML = '<p class="empty">该状态暂无条目。</p>';
-        setSelAllVisible(false);
-        updateBatchBar();
+      listState = { items: items.slice(), total: total, offset: items.length, hasMore: hasMore, loadingMore: false };
+    } else {
+      var existSet = {};
+      listState.items.forEach(function (it) { existSet[String(it.id)] = true; });
+      var added = items.filter(function (it) { return !existSet[String(it.id)]; });
+      listState.items = listState.items.concat(added);
+      listState.total = total;
+      listState.offset = listState.items.length;
+      listState.hasMore = hasMore;
+      listState.loadingMore = false;
+      items = added;
+    }
+
+    if (!listState.items.length) {
+      box.innerHTML = '<p class="empty">' + emptyListText(status) + '</p>';
+      setSelAllVisible(false);
+      updateBatchBar();
+      updateListMetaAndPager();
+      return;
+    }
+
+    var frag = document.createDocumentFragment();
+    if (status === 'flagged') {
+      items.forEach(function (issue) { buildFlaggedCard(issue, frag); });
+    } else {
+      items.forEach(function (p) { buildCard(p, frag); });
+    }
+    box.appendChild(frag);
+    setSelAllVisible(true);
+    syncSelAll();
+    updateBatchBar();
+    updateListMetaAndPager();
+  }
+
+  function loadList(status, box, opts) {
+    opts = opts || {};
+    var append = !!opts.append;
+    if (append) {
+      if (listState.loadingMore) return Promise.resolve();
+      listState.loadingMore = true;
+      updateListMetaAndPager();
+    } else {
+      if (listAbort) { try { listAbort.abort(); } catch (e) {} listAbort = null; }
+      if (!opts.quiet) box.innerHTML = '<p class="empty">加载中…</p>';
+    }
+
+    var seq = append ? listReqSeq : ++listReqSeq;
+    var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    if (!append) listAbort = ctrl;
+
+    return fetchReviewPage({
+      status: status,
+      singer: statusSinger,
+      q: searchQuery,
+      offset: append ? listState.offset : 0,
+      limit: PAGE_SIZE,
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(function (data) {
+      if (seq !== listReqSeq || current !== 'submissions' || status !== statusSel) return;
+      renderReviewPage(status, data, box, append);
+    }).catch(function (err) {
+      if (err && err.name === 'AbortError') return;
+      if (seq !== listReqSeq || current !== 'submissions') return;
+      if (append) {
+        listState.loadingMore = false;
+        updateListMetaAndPager();
+        if (window.AppDialog) AppDialog.toast((err && err.message) || '加载更多失败，请重试', { type: 'error' });
         return;
       }
-      list.forEach(function (p) { buildCard(p, box); });
-      setSelAllVisible(status === 'pending');
+      renderError(box, (err && err.message) || '演出列表加载失败，请检查网络或重新登录', function () { loadList(status, box); });
+      setSelAllVisible(false);
       updateBatchBar();
-    }).catch(function () {
-      renderError(box, '演出列表加载失败，请检查网络或重新登录', function () { loadList(status, box); });
+      updateListMetaAndPager();
     });
   }
 
@@ -849,22 +1297,49 @@
         b.addEventListener('click', function () { b.classList.toggle('active'); });
       });
       box.querySelector('[data-save]').addEventListener('click', function () {
+        var saveBtn = box.querySelector('[data-save]');
         var ids = [];
+        var nextTags = [];
         Array.prototype.forEach.call(box.querySelectorAll('.tag-chips .tag-chip.active'), function (b) {
           var tagId = b.getAttribute('data-tag');
-          if (tagId) ids.push(tagId);
+          if (tagId) {
+            ids.push(tagId);
+            nextTags.push({ id: tagId, name: b.textContent, category_name: '' });
+          }
         });
-        Object.keys(songSel).forEach(function (id) { ids.push(id); });
-        var y = Number(box.querySelector('#pe-year').value);
-        if (!(Number.isFinite(y) && y >= 1900 && y <= 2100 && Math.floor(y) === y)) {
-          alert('年份需在 1900-2100'); return;
-        }
+        Object.keys(songSel).forEach(function (id) {
+          ids.push(id);
+          nextTags.push({ id: id, name: songSel[id], category_name: SONG });
+        });
+        var yRaw = box.querySelector('#pe-year').value.trim();
         var body = { tag_ids: ids };
-        if (y !== Number(perf.year)) body.year = y;
+        if (yRaw === '') {
+          if (perf.year != null && perf.year !== '') body.year = null;
+        } else {
+          var y = Number(yRaw);
+          if (!(Number.isFinite(y) && y >= 1900 && y <= 2100 && Math.floor(y) === y)) {
+            AppDialog.toast('年份需在 1900-2100（不详请留空）', { type: 'error' }); return;
+          }
+          if (y !== Number(perf.year)) body.year = y;
+        }
         var typeV = box.querySelector('#pe-type').value;
         if (typeV !== String(perf.type || '')) body.type = typeV;
+        if (saveBtn) saveBtn.disabled = true;
         Auth.request('PATCH', '/api/performances/' + encodeURIComponent(perf.id) + '/tags', body).then(function (r) {
-          if (r.ok) reload(); else alert(r.data.error || '保存失败');
+          if (r.ok) {
+            if (r.data && Object.prototype.hasOwnProperty.call(r.data, 'year')) perf.year = r.data.year;
+            if (r.data && Object.prototype.hasOwnProperty.call(r.data, 'type')) perf.type = r.data.type;
+            perf.tags = nextTags;
+            var freshCard = buildCard(perf, null);
+            if (card && card.parentNode) card.replaceWith(freshCard);
+            if (window.AppDialog) AppDialog.toast('已保存修改', { type: 'success' });
+          } else {
+            if (saveBtn) saveBtn.disabled = false;
+            AppDialog.toast((r.data && r.data.error) || '保存失败', { type: 'error' });
+          }
+        }).catch(function () {
+          if (saveBtn) saveBtn.disabled = false;
+          AppDialog.toast('网络错误，请重试', { type: 'error' });
         });
       });
       // 取消:收起面板、丢弃未保存改动(再开会重拉目录重建)
@@ -928,7 +1403,7 @@
         var v = nameEl.value.trim();
         if (!v || v === cat.name) return;
         Auth.request('PATCH', '/api/tags', { action: 'rename_category', id: cat.id, name: v }).then(function (r) {
-          if (r.ok) reload(); else alert(r.data.error || '重命名失败');
+          if (r.ok) reload(); else AppDialog.toast(r.data.error || '重命名失败', { type: 'error' });
         });
       });
       var del = document.createElement('button');
@@ -942,21 +1417,17 @@
             if (r.ok) {
               if (window.AppDialog) AppDialog.toast('类别「' + cat.name + '」已删除', { type: 'info' });
               reload();
-            } else {
-              if (window.AppDialog) AppDialog.alert(r.data.error || '删除失败', { title: '操作失败' });
-              else alert(r.data.error || '删除失败');
+            } else if (window.AppDialog) {
+              AppDialog.toast(r.data.error || '删除失败', { type: 'error' });
             }
           });
         };
         if (window.AppDialog) {
           AppDialog.confirm({
-            title: '删除类别确认',
             message: '确定删除类别「' + cat.name + '」及其全部标签？此操作不可逆。',
             confirmText: '删除类别',
             danger: true
           }).then(function (ok) { if (ok) doDelCat(); });
-        } else if (confirm('删除类别「' + cat.name + '」及其全部标签?')) {
-          doDelCat();
         }
       });
       row.appendChild(rn); row.appendChild(del);
@@ -979,7 +1450,7 @@
           var v = input.value.trim();
           if (!v || v === tag.name) return;
           Auth.request('PATCH', '/api/tags', { action: 'rename_tag', id: tag.id, name: v }).then(function (r) {
-            if (r.ok) reload(); else alert(r.data.error || '改名失败');
+            if (r.ok) reload(); else AppDialog.toast(r.data.error || '改名失败', { type: 'error' });
           });
         });
         trow.appendChild(rn2);
@@ -993,19 +1464,22 @@
         var saveAlias = document.createElement('button');
         saveAlias.type = 'button'; saveAlias.className = 'ghost-icon-btn ghost-icon-btn--ok';
         saveAlias.innerHTML = window.Icons ? Icons.get('check') : '存';
-        saveAlias.title = '保存上方别名(顿号分隔)';
+        saveAlias.title = '保存别名（顿号分隔）';
         saveAlias.setAttribute('aria-label', '保存别名');
         var saveAliasNow = function () {
           var arr = aliasInput.value.split(/[、\n]/).map(function (s) { return s.trim(); }).filter(Boolean);
           saveAlias.disabled = true;
           Auth.request('PATCH', '/api/tags', { action: 'set_aliases', id: tag.id, aliases: arr }).then(function (r) {
             saveAlias.disabled = false;
-            if (r.ok) reload(); else alert(r.data.error || '保存别名失败');
+            if (r.ok) reload(); else AppDialog.toast(r.data.error || '保存别名失败', { type: 'error' });
           });
         };
         saveAlias.addEventListener('click', saveAliasNow);
         aliasInput.addEventListener('keydown', function (ev) {
-          if (ev.key === 'Enter') { ev.preventDefault(); saveAliasNow(); }
+          if (ev.key === 'Enter') {
+            if (ev.isComposing || ev.keyCode === 229) return;
+            ev.preventDefault(); saveAliasNow();
+          }
         });
         trow.appendChild(saveAlias);
         var del2 = document.createElement('button');
@@ -1019,21 +1493,17 @@
               if (r.ok) {
                 if (window.AppDialog) AppDialog.toast('标签「' + tag.name + '」已删除', { type: 'info' });
                 reload();
-              } else {
-                if (window.AppDialog) AppDialog.alert(r.data.error || '删除失败', { title: '操作失败' });
-                else alert(r.data.error || '删除失败');
+              } else if (window.AppDialog) {
+                AppDialog.toast(r.data.error || '删除失败', { type: 'error' });
               }
             });
           };
           if (window.AppDialog) {
             AppDialog.confirm({
-              title: '删除标签确认',
               message: '确定删除标签「' + tag.name + '」？',
               confirmText: '删除',
               danger: true
             }).then(function (ok) { if (ok) doDelTag(); });
-          } else if (confirm('删除标签「' + tag.name + '」?')) {
-            doDelTag();
           }
         });
         trow.appendChild(del2);
@@ -1102,10 +1572,10 @@
             '<div class="filter-dropdown__menu" id="song-singer-menu" role="listbox" hidden></div>' +
           '</div>' +
           '<div class="searchbox">' +
-            '<span class="searchbox__icon">' + ((window.ICONS && ICONS.svg) ? ICONS.svg('search', 18) : (window.Icons ? Icons.get('search') : '🔍')) + '</span>' +
+            '<span class="searchbox__icon">' + (window.Icons ? Icons.get('search') : '') + '</span>' +
             '<input type="text" class="searchbox__input" id="song-search-input" placeholder="搜索歌曲或别名..." value="' + Auth.esc(songSearchKeyword || '') + '" />' +
             '<button type="button" class="searchbox__clear" id="song-search-clear" ' + (songSearchKeyword ? '' : 'hidden') + ' aria-label="清空搜索">' +
-              ((window.ICONS && ICONS.svg) ? ICONS.svg('close', 14) : (window.Icons ? Icons.get('close') : '×')) +
+              (window.Icons ? Icons.get('close') : '') +
             '</button>' +
           '</div>' +
           '<label class="song-select-all-wrap">' +
@@ -1159,15 +1629,13 @@
       addSubmitBtn.addEventListener('click', function () {
         var singerId = addSingerSel.value;
         if (!singerId) {
-          if (window.AppDialog) AppDialog.alert('请先选择归属歌手', { title: '提示' });
-          else alert('请先选择归属歌手');
+          if (window.AppDialog) AppDialog.toast('请先选择归属歌手', { type: 'warning' });
           return;
         }
         var raw = addNamesInp.value.trim();
         var names = raw.split(/[\n,，、]/).map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 50);
         if (!names.length) {
-          if (window.AppDialog) AppDialog.alert('请填写至少一个歌曲名', { title: '提示' });
-          else alert('请填写至少一个歌曲名');
+          if (window.AppDialog) AppDialog.toast('请填写至少一个歌曲名', { type: 'warning' });
           return;
         }
         addSubmitBtn.disabled = true;
@@ -1182,13 +1650,12 @@
             if (window.AppDialog && AppDialog.toast) AppDialog.toast('已成功添加 ' + names.length + ' 首歌曲', { type: 'success' });
             closeAddPanel();
             reload();
-          } else {
-            if (window.AppDialog) AppDialog.alert(r.data.error || '添加失败', { title: '操作失败' });
-            else alert(r.data.error || '添加失败');
+          } else if (window.AppDialog) {
+            AppDialog.toast(r.data.error || '添加失败', { type: 'error' });
           }
         }).catch(function () {
           addSubmitBtn.disabled = false;
-          if (window.AppDialog) AppDialog.alert('网络错误，请重试');
+          if (window.AppDialog) AppDialog.toast('网络错误，请重试', { type: 'error' });
         });
       });
 
@@ -1323,25 +1790,21 @@
               if (window.AppDialog && AppDialog.toast) AppDialog.toast('已删除选中的 ' + ids.length + ' 首歌曲', { type: 'info' });
               selectedSongIds = {};
               reload();
-            } else {
-              if (window.AppDialog) AppDialog.alert(r.data.error || '批量删除失败', { title: '操作失败' });
-              else alert(r.data.error || '批量删除失败');
+            } else if (window.AppDialog) {
+              AppDialog.toast(r.data.error || '批量删除失败', { type: 'error' });
             }
           }).catch(function () {
             batchDelBtn.disabled = false;
-            if (window.AppDialog) AppDialog.alert('网络错误，请重试');
+            if (window.AppDialog) AppDialog.toast('网络错误，请重试', { type: 'error' });
           });
         };
 
         if (window.AppDialog && AppDialog.confirm) {
           AppDialog.confirm({
-            title: '批量删除歌曲',
             message: '确定批量删除选中的 ' + ids.length + ' 首歌曲？此操作不可逆。',
             confirmText: '批量删除',
             danger: true
           }).then(function (ok) { if (ok) doBatchDel(); });
-        } else if (confirm('确定批量删除选中的 ' + ids.length + ' 首歌曲？')) {
-          doBatchDel();
         }
       });
     }
@@ -1478,7 +1941,6 @@
         var doRename = function () {
           if (window.AppDialog && AppDialog.prompt) {
             AppDialog.prompt({
-              title: '修改歌名',
               message: '输入歌曲的新名称：',
               defaultValue: tag.name,
               placeholder: '歌曲名称'
@@ -1491,19 +1953,10 @@
                   tag.name = v;
                   if (window.AppDialog && AppDialog.toast) AppDialog.toast('歌名已更新为「' + v + '」', { type: 'success' });
                   renderGrid();
-                } else {
-                  if (window.AppDialog) AppDialog.alert(r.data.error || '修改失败', { title: '操作失败' });
-                  else alert(r.data.error || '修改失败');
+                } else if (window.AppDialog) {
+                  AppDialog.toast(r.data.error || '修改失败', { type: 'error' });
                 }
               });
-            });
-          } else {
-            var v = prompt('修改歌名：', tag.name);
-            if (!v || v.trim() === tag.name) return;
-            v = v.trim();
-            Auth.request('PATCH', '/api/tags', { action: 'rename_tag', id: tag.id, name: v }).then(function (r) {
-              if (r.ok) { tag.name = v; renderGrid(); }
-              else alert(r.data.error || '修改失败');
             });
           }
         };
@@ -1515,7 +1968,6 @@
           var def = (tag.aliases || []).join('、');
           if (window.AppDialog && AppDialog.prompt) {
             AppDialog.prompt({
-              title: '设置同歌别名',
               message: '输入同歌别名（多个别名用顿号、或逗号分隔），批准同名提案时自动并入本歌曲：',
               defaultValue: def,
               placeholder: '如：普通朋友、David Tao Friends'
@@ -1527,19 +1979,10 @@
                   tag.aliases = arr;
                   if (window.AppDialog && AppDialog.toast) AppDialog.toast('别名已更新', { type: 'success' });
                   renderGrid();
-                } else {
-                  if (window.AppDialog) AppDialog.alert(r.data.error || '保存别名失败', { title: '操作失败' });
-                  else alert(r.data.error || '保存别名失败');
+                } else if (window.AppDialog) {
+                  AppDialog.toast(r.data.error || '保存别名失败', { type: 'error' });
                 }
               });
-            });
-          } else {
-            var val = prompt('设置别名（顿号隔开）：', def);
-            if (val == null) return;
-            var arr = val.split(/[、,，\n]/).map(function (s) { return s.trim(); }).filter(Boolean);
-            Auth.request('PATCH', '/api/tags', { action: 'set_aliases', id: tag.id, aliases: arr }).then(function (r) {
-              if (r.ok) { tag.aliases = arr; renderGrid(); }
-              else alert(r.data.error || '保存别名失败');
             });
           }
         });
@@ -1553,21 +1996,17 @@
                 if (window.AppDialog && AppDialog.toast) AppDialog.toast('歌曲「' + tag.name + '」已删除', { type: 'info' });
                 delete selectedSongIds[tag.id];
                 reload();
-              } else {
-                if (window.AppDialog) AppDialog.alert(r.data.error || '删除失败', { title: '操作失败' });
-                else alert(r.data.error || '删除失败');
+              } else if (window.AppDialog) {
+                AppDialog.toast(r.data.error || '删除失败', { type: 'error' });
               }
             });
           };
           if (window.AppDialog && AppDialog.confirm) {
             AppDialog.confirm({
-              title: '删除歌曲确认',
               message: '确定删除歌曲「' + tag.name + '」？关联演出将解除该曲目标签。',
               confirmText: '删除',
               danger: true
             }).then(function (ok) { if (ok) doDel(); });
-          } else if (confirm('确定删除歌曲「' + tag.name + '」？')) {
-            doDel();
           }
         });
 
@@ -1633,9 +2072,9 @@
           box.querySelectorAll('.review-item__tag-checkbox:checked'),
           function (c) { return c.dataset.id; }
         ).map(function (c) { return c.dataset.id; });
-        if (!ids.length) { alert('请先勾选提案'); return; }
+        if (!ids.length) { AppDialog.toast('请先勾选提案', { type: 'info' }); return; }
         Auth.request('PATCH', '/api/tags', { action: 'batch', ids: ids, op: op }).then(function (r) {
-          if (r.ok) reload(); else alert(r.data.error || '操作失败');
+          if (r.ok) reload(); else AppDialog.toast(r.data.error || '操作失败', { type: 'error' });
         });
       }
     }).catch(function () {
@@ -1682,7 +2121,7 @@
       var name = document.getElementById('tm-new-cat').value.trim();
       if (!name) return;
       Auth.request('POST', '/api/tags', { action: 'create_category', name: name }).then(function (r) {
-        if (r.ok) reload(); else alert(r.data.error || '创建失败');
+        if (r.ok) reload(); else AppDialog.toast(r.data.error || '创建失败', { type: 'error' });
       });
     });
     document.getElementById('tm-add-tags').addEventListener('click', function () {
@@ -1691,7 +2130,7 @@
       if (!catId || !names.length) return;
       var body = { action: 'create_tags_batch', category_id: catId, names: names };
       Auth.request('POST', '/api/tags', body).then(function (r) {
-        if (r.ok) reload(); else alert(r.data.error || '添加失败');
+        if (r.ok) reload(); else AppDialog.toast(r.data.error || '添加失败', { type: 'error' });
       });
     });
     document.getElementById('tm-proposals-load').addEventListener('click', loadProposals);
@@ -1756,7 +2195,7 @@
     singerApproveOverlay.setAttribute('aria-labelledby', 'sa-title');
     singerApproveOverlay.innerHTML =
       '<div class="modal-backdrop"></div>' +
-      '<div class="modal-card" style="max-width:460px">' +
+      '<div class="modal-card modal-card--sm">' +
         '<header class="modal-head">' +
           '<div><h2 id="sa-title">批准歌手</h2>' +
           '<p class="modal-meta">' + Auth.esc(req.name_zh || '') + (req.name_en ? ' · ' + Auth.esc(req.name_en) : '') + '</p></div>' +
@@ -1767,7 +2206,7 @@
             '<input class="input" id="sa-slug" maxlength="60" value="' + Auth.esc(autoSlug) + '" placeholder="' + (autoSlug ? '' : '英文名无法生成,请填写,如 stefanie') + '"></label>' +
           '<p class="form-note" id="sa-preview"></p>' +
           '<p class="form-err" id="sa-err" hidden></p>' +
-          '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px">' +
+          '<div class="modal-actions">' +
             '<button type="button" class="btn btn--ghost" data-sa-cancel>取消</button>' +
             '<button type="button" class="btn" id="sa-confirm">确认上线</button>' +
           '</div>' +
@@ -1779,36 +2218,56 @@
     var errEl = singerApproveOverlay.querySelector('#sa-err');
     var prevEl = singerApproveOverlay.querySelector('#sa-preview');
 
+    function slugTypingClean(raw) {
+      if (window.SingerRequest && SingerRequest.slugTypingClean) return SingerRequest.slugTypingClean(raw);
+      return String(raw || '')
+        .toLowerCase()
+        .replace(/\s+/g, '-')
+        .replace(/[^a-z0-9-]/g, '')
+        .replace(/-+/g, '-')
+        .replace(/^-+/, '');
+    }
     function slugClean() {
-      // 输入即清洗:仅保留小写字母数字连字符,连写 `-` 合并、去首尾
+      // 最终提交/失焦清洗:仅保留小写字母数字连字符,连写 `-` 合并、去首尾
       return slugFromNameEn(slugEl.value);
     }
     function refresh() {
-      var v = slugClean();
+      var v = slugTypingClean(slugEl.value);
       if (slugEl.value !== v) slugEl.value = v;
-      var slug = v || autoSlug;            // 空输入回退自动生成(纯中文时 autoSlug='' → 显示占位提醒)
+      var slug = slugFromNameEn(v) || autoSlug; // 空输入回退自动生成(纯中文时 autoSlug='' → 显示占位提醒)
       prevEl.textContent = '将上线为 /singer/' + slug;
       if (slug && approveExistingIds[slug]) {
         prevEl.textContent += '  ·  已被占用,将自动存为 /singer/' + slug + '-2';
       }
       errEl.hidden = true;
     }
+    function finalizeInput() {
+      var v = slugClean();
+      if (slugEl.value !== v) slugEl.value = v;
+      refresh();
+    }
     function validate() {
       var slug = slugClean();
       if (!slug && !autoSlug) {
-        errEl.textContent = '英文名无法生成网址 id,请在上方填写(小写字母/数字/连字符)';
-        errEl.hidden = false;
+        if (window.AppDialog && AppDialog.toast) {
+          AppDialog.toast('英文名无法生成网址 id，请在上方填写(小写字母/数字/连字符)', { type: 'error' });
+        }
+        slugEl.focus();
         return null;
       }
       if (!slug) slug = autoSlug;
       if (!/^[a-z0-9][a-z0-9-]{0,59}$/.test(slug)) {
-        errEl.textContent = '网址 id 只能含小写字母/数字/连字符,且以字母或数字开头';
-        errEl.hidden = false;
+        if (window.AppDialog && AppDialog.toast) {
+          AppDialog.toast('网址 id 只能含小写字母/数字/连字符，且以字母或数字开头', { type: 'error' });
+        }
+        slugEl.focus();
         return null;
       }
       return slug;
     }
     slugEl.addEventListener('input', refresh);
+    slugEl.addEventListener('blur', finalizeInput);
+    singerApproveOverlay.querySelector('.modal-backdrop').addEventListener('click', closeSingerApprove);
     singerApproveOverlay.querySelector('[data-sa-close]').addEventListener('click', closeSingerApprove);
     singerApproveOverlay.querySelector('[data-sa-cancel]').addEventListener('click', closeSingerApprove);
     singerApproveOverlay.querySelector('#sa-confirm').addEventListener('click', function () {
@@ -1820,7 +2279,10 @@
       confirmBtn.disabled = true;
       Auth.request('PATCH', '/api/singer-requests/' + encodeURIComponent(req.id), body).then(function (rr) {
         if (rr.ok) { closeSingerApprove(); load(); }
-        else { confirmBtn.disabled = false; errEl.textContent = rr.data.error || '批准失败'; errEl.hidden = false; }
+        else {
+          confirmBtn.disabled = false;
+          if (window.AppDialog && AppDialog.toast) AppDialog.toast(rr.data.error || '批准失败', { type: 'error' });
+        }
       });
     });
     document.addEventListener('keydown', onApproveKey);
@@ -1867,23 +2329,19 @@
                 if (rr.ok) {
                   if (window.AppDialog) AppDialog.toast('已驳回该歌手申请', { type: 'info' });
                   load();
-                } else {
-                  if (window.AppDialog) AppDialog.alert(rr.data.error || '驳回失败', { title: '操作失败' });
-                  else alert(rr.data.error || '驳回失败');
+                } else if (window.AppDialog) {
+                  AppDialog.toast(rr.data.error || '驳回失败', { type: 'error' });
                 }
               });
             };
             if (window.AppDialog) {
               AppDialog.prompt({
-                title: '驳回歌手申请',
                 message: '请输入驳回原因，将反馈给申请者：',
                 placeholder: '如：已收录同名歌手，或信息不全...',
                 multiline: true,
                 confirmText: '确认驳回',
                 danger: true
               }).then(doRejectSinger);
-            } else {
-              doRejectSinger(prompt('驳回原因:'));
             }
           });
         });
@@ -1933,24 +2391,19 @@
                 load();
               } else {
                 b.disabled = false;
-                if (window.AppDialog) AppDialog.alert(r.data.error || '切换失败', { title: '操作失败' });
-                else alert(r.data.error || '切换失败');
+                if (window.AppDialog) AppDialog.toast(r.data.error || '切换失败', { type: 'error' });
               }
             }).catch(function () {
               b.disabled = false;
-              if (window.AppDialog) AppDialog.alert('网络错误,请重试');
-              else alert('网络错误,请重试');
+              if (window.AppDialog) AppDialog.toast('网络错误，请重试', { type: 'error' });
             });
           };
           if (window.AppDialog) {
             AppDialog.confirm({
-              title: targetActive === 0 ? '停用歌手确认' : '上线歌手确认',
               message: msg,
               confirmText: '确认' + seg.label,
               danger: targetActive === 0
             }).then(function (ok) { if (ok) doToggleStatus(); });
-          } else if (confirm(msg)) {
-            doToggleStatus();
           }
         });
       }
@@ -2025,23 +2478,18 @@
             if (window.AppDialog) AppDialog.toast('歌手「' + s.name_zh + '」已删除', { type: 'info' });
             load();
           } else if (r.status === 400) {
-            if (window.AppDialog) AppDialog.alert(r.data.error || '该歌手下有演出，不能删除，可先停用', { title: '无法删除' });
-            else alert(r.data.error || '该歌手下有演出,不能删除,可先停用');
+            if (window.AppDialog) AppDialog.toast(r.data.error || '该歌手下有演出，不能删除，可先停用', { type: 'warning' });
           } else {
-            if (window.AppDialog) AppDialog.alert(r.data.error || '删除失败', { title: '操作失败' });
-            else alert(r.data.error || '删除失败');
+            if (window.AppDialog) AppDialog.toast(r.data.error || '删除失败', { type: 'error' });
           }
         });
       };
       if (window.AppDialog) {
         AppDialog.confirm({
-          title: '删除歌手确认',
           message: msg,
           confirmText: '删除歌手',
           danger: true
         }).then(function (ok) { if (ok) doDelSinger(); });
-      } else if (confirm(msg)) {
-        doDelSinger();
       }
     });
     actions.appendChild(delBtn);
@@ -2087,35 +2535,39 @@
         intro: box.querySelector('.se-intro').value.trim(),
         sort_order: Number(box.querySelector('.se-sort_order').value)
       };
-      if (!body.name_zh) { alert('中文名必填'); return; }
-      if (!body.name_en) { alert('英文名必填'); return; }
+      if (!body.name_zh) { AppDialog.toast('中文名必填', { type: 'error' }); return; }
+      if (!body.name_en) { AppDialog.toast('英文名必填', { type: 'error' }); return; }
       if (body.portrait && !/^https?:\/\//i.test(body.portrait) && !/^\/(?!\/)/.test(body.portrait)) {
-        alert('大头照需为 http(s):// 链接或站内路径'); return;
+        AppDialog.toast('大头照需为 http(s):// 链接或站内路径', { type: 'error' }); return;
       }
       Auth.request('PATCH', '/api/singers/' + encodeURIComponent(s.id), body).then(function (r) {
-        if (r.ok) load(); else alert(r.data.error || '保存失败');
+        if (r.ok) load(); else AppDialog.toast(r.data.error || '保存失败', { type: 'error' });
       });
     });
     box.querySelector('[data-se-cancel]').addEventListener('click', function () { box.hidden = true; });
 
     // 大头照本地上传替换:上传成功回填 URL 输入(与手填 URL/站内路径同路,保存时统一提交)
     var seFile = box.querySelector('[data-se-file]');
-    var seUpstat = box.querySelector('[data-se-upstat]');
-    box.querySelector('[data-se-pick]').addEventListener('click', function () { seFile.click(); });
+    var sePick = box.querySelector('[data-se-pick]');
+    sePick.addEventListener('click', function () { seFile.click(); });
     seFile.addEventListener('change', function () {
       var f = seFile.files && seFile.files[0];
       seFile.value = ''; // 允许重复选同一文件
       if (!f) return;
-      seUpstat.textContent = '处理中…';
+      sePick.disabled = true;
       PortraitUpload.toDataUrl(f).then(function (r) {
         return PortraitUpload.upload(r.data, r.mime).then(function (url) { return { r: r, url: url }; });
       }).then(function (res) {
+        sePick.disabled = false;
         box.querySelector('.se-portrait').value = res.url;
-        seUpstat.textContent = '已填入上传图,点「保存」后生效。';
-        seUpstat.style.color = '';
+        if (window.AppDialog && AppDialog.toast) {
+          AppDialog.toast('已填入上传图，点「保存」后生效', { type: 'success' });
+        }
       }).catch(function (err) {
-        seUpstat.textContent = (err && err.message) ? err.message : '上传失败,请重试';
-        seUpstat.style.color = '#a8372d';
+        sePick.disabled = false;
+        if (window.AppDialog && AppDialog.toast) {
+          AppDialog.toast((err && err.message) ? err.message : '上传失败，请重试', { type: 'error' });
+        }
       });
     });
   }
@@ -2147,8 +2599,31 @@
     s1.innerHTML = '<h3>待审歌手请求</h3><div id="sr-requests"></div>';
     var s2 = document.createElement('div');
     s2.className = 'tag-manager__section';
-    s2.innerHTML = '<h3>已上线歌手</h3><div id="sr-singers"></div>';
+    s2.innerHTML =
+      '<div class="tag-manager__head">' +
+        '<h3>歌手管理</h3>' +
+        '<button type="button" class="btn btn--sm" id="sr-add-singer-btn">+ 新增歌手</button>' +
+      '</div>' +
+      '<div id="sr-singers"></div>';
     box.appendChild(s1); box.appendChild(s2);
+    var addBtn = s2.querySelector('#sr-add-singer-btn');
+    if (addBtn) {
+      addBtn.addEventListener('click', function () {
+        if (!window.SingerRequest) return;
+        window.SingerRequest.open({
+          mode: 'admin',
+          endpoint: '/api/singers',
+          onSuccess: function (data) {
+            var sid = data && data.singer_id ? '（/singer/' + data.singer_id + '）' : '';
+            var stateText = (data && data.active === 0) ? '（停用/筹备中）' : '';
+            if (window.AppDialog) {
+              AppDialog.toast('歌手已新增' + stateText + sid, { type: 'success', duration: 3000 });
+            }
+            load();
+          }
+        });
+      });
+    }
     loadSingerRequests(document.getElementById('sr-requests'));
     loadSingersManager(document.getElementById('sr-singers'));
   }
@@ -2552,12 +3027,145 @@
     );
   }
 
-  /** 加载与审核微简介 (众包一句话简介) */
+  var _reviewCommentsCache = null;
+
+  function renderReviewComments(box, list, query) {
+    var q = String(query || '').trim().toLowerCase();
+    var filtered = !q ? list : list.filter(function (c) {
+      var perf = c.perf || {};
+      var hay = [
+        c.username, c.handle, c.reply_to_name, c.content,
+        perf.title, perf.city, perf.year, perf.date
+      ].join(' ').toLowerCase();
+      return hay.indexOf(q) !== -1;
+    });
+
+    var countEl = box.querySelector('.review-cm-count');
+    if (countEl) {
+      countEl.textContent = q ? ('匹配 ' + filtered.length + ' / ' + list.length + ' 条') : ('共 ' + list.length + ' 条');
+    }
+
+    var listWrap = box.querySelector('.review-cm-list');
+    if (!listWrap) return;
+    if (!filtered.length) {
+      listWrap.innerHTML = '<p class="empty">' + (q ? '没有匹配的评论。' : '暂无演出评论。') + '</p>';
+      return;
+    }
+
+    listWrap.innerHTML = '';
+    filtered.forEach(function (c) {
+      var perf = c.perf || {};
+      var row = document.createElement('article');
+      row.className = 'review-cm-row';
+      row.setAttribute('data-cm-id', String(c.id));
+      if (c.parent_id) row.setAttribute('data-cm-parent', String(c.parent_id));
+      var viewHref = '/singer/' + encodeURIComponent(perf.singer || 'david-tao') + '?perf=' + encodeURIComponent(c.performance_id);
+      var replyHint = c.reply_to_name
+        ? '<span class="review-cm-row__reply">回复 @' + Auth.esc(c.reply_to_name) + '</span>'
+        : (c.parent_id ? '<span class="review-cm-row__reply">回复</span>' : '');
+      var perfMeta = [perf.city, perf.year].filter(Boolean).join(' · ');
+      row.innerHTML =
+        '<div class="review-cm-row__head">' +
+          '<span class="review-cm-row__author">' + Auth.esc(c.username) + '</span>' +
+          replyHint +
+          '<span class="review-cm-row__time">' + Auth.esc(fmtAuditTime(c.created_at)) + '</span>' +
+          '<a href="' + viewHref + '" target="_blank" rel="noopener noreferrer" class="review-cm-row__perf" title="' + Auth.esc(perf.title || '') + '">' +
+            Auth.esc(perf.title || c.performance_id) + (perfMeta ? ' (' + Auth.esc(perfMeta) + ')' : '') + ' ↗' +
+          '</a>' +
+          '<button type="button" class="ghost-icon-btn ghost-icon-btn--danger review-cm-row__del" data-act="del-comment" data-id="' + Auth.esc(c.id) + '" title="删除评论" aria-label="删除评论">' +
+            (window.Icons ? Icons.get('delete') : '删除') +
+          '</button>' +
+        '</div>' +
+        '<div class="review-cm-row__text">' + Auth.esc(c.content) + '</div>';
+
+      var delBtn = row.querySelector('[data-act="del-comment"]');
+      if (delBtn) {
+        delBtn.addEventListener('click', function () {
+          var doDel = function () {
+            delBtn.disabled = true;
+            Auth.request('DELETE', '/api/comments/' + encodeURIComponent(c.id)).then(function (res) {
+              if (res.ok) {
+                var cidStr = String(c.id);
+                _reviewCommentsCache = (_reviewCommentsCache || list).filter(function (item) {
+                  return String(item.id) !== cidStr && String(item.parent_id) !== cidStr;
+                });
+                // 原地移除被删评论及其子回复 DOM,不重建整列表、不跳滚动位
+                row.remove();
+                Array.prototype.slice.call(listWrap.querySelectorAll('[data-cm-parent]')).forEach(function (childRow) {
+                  if (childRow.getAttribute('data-cm-parent') === cidStr) childRow.remove();
+                });
+                var remainDom = listWrap.querySelectorAll('.review-cm-row').length;
+                if (countEl) {
+                  countEl.textContent = q
+                    ? ('匹配 ' + remainDom + ' / ' + _reviewCommentsCache.length + ' 条')
+                    : ('共 ' + _reviewCommentsCache.length + ' 条');
+                }
+                if (!remainDom) {
+                  listWrap.innerHTML = '<p class="empty">' + (q ? '没有匹配的评论。' : '暂无演出评论。') + '</p>';
+                }
+                if (window.AppDialog && AppDialog.toast) AppDialog.toast('已删除评论', { type: 'info' });
+              } else {
+                delBtn.disabled = false;
+                if (window.AppDialog && AppDialog.toast) AppDialog.toast((res.data && res.data.error) || '删除失败', { type: 'error' });
+              }
+            }).catch(function () {
+              delBtn.disabled = false;
+              if (window.AppDialog && AppDialog.toast) AppDialog.toast('网络错误，请重试', { type: 'error' });
+            });
+          };
+          if (window.AppDialog && AppDialog.confirm) {
+            AppDialog.confirm({ message: '确认删除这条评论？', confirmText: '确认删除', danger: true }).then(function (ok) {
+              if (ok) doDel();
+            });
+          }
+        });
+      }
+      listWrap.appendChild(row);
+    });
+  }
+
+  function mountReviewCommentsShell(box, list) {
+    box.innerHTML =
+      '<div class="review-cm-bar">' +
+        '<input type="search" class="input review-cm-search" placeholder="搜索评论内容 / 用户名 / 演出标题 / 城市…" aria-label="搜索评论">' +
+        '<span class="review-cm-count"></span>' +
+      '</div>' +
+      '<div class="review-cm-list"></div>';
+    var searchEl = box.querySelector('.review-cm-search');
+    if (searchEl) {
+      searchEl.addEventListener('input', function () {
+        renderReviewComments(box, _reviewCommentsCache || list, searchEl.value);
+      });
+    }
+    renderReviewComments(box, list, '');
+  }
+
+  function loadReviewComments(box) {
+    if (_reviewCommentsCache) {
+      mountReviewCommentsShell(box, _reviewCommentsCache);
+      return;
+    }
+    box.innerHTML = '<p class="empty">加载中…</p>';
+    Auth.request('GET', '/api/review/comments').then(function (r) {
+      if (!r.ok || !r.data || !Array.isArray(r.data.comments)) {
+        box.innerHTML = '<p class="empty">加载失败: ' + Auth.esc((r.data && r.data.error) || '未知错误') + '</p>';
+        return;
+      }
+      _reviewCommentsCache = r.data.comments;
+      mountReviewCommentsShell(box, _reviewCommentsCache);
+    });
+  }
+
+  var introsReqSeq = 0;
+
+  /** 加载与审核微简介 (众包一句话简介,支持竞态保护 + 原地无闪移除) */
   function loadIntros(status, singer, box) {
+    var seq = ++introsReqSeq;
     box.innerHTML = '<p class="empty">加载中…</p>';
     var url = '/api/singer-intros?admin=1&status=' + encodeURIComponent(status);
     if (singer) url += '&singer=' + encodeURIComponent(singer);
-    Auth.request('GET', url).then(function (r) {
+    return Auth.request('GET', url).then(function (r) {
+      if (seq !== introsReqSeq || current !== 'intros') return;
       if (!r.ok || !r.data || !r.data.intros) {
         renderError(box, (r.data && r.data.error) || '微简介加载失败', function () {
           loadIntros(status, singer, box);
@@ -2570,6 +3178,15 @@
         return;
       }
       box.innerHTML = '';
+      var frag = document.createDocumentFragment();
+
+      function removeIntroCard(cardEl) {
+        cardEl.remove();
+        if (!box.querySelector('.list-card')) {
+          box.innerHTML = '<p class="empty">暂无该状态下的微简介。</p>';
+        }
+      }
+
       list.forEach(function (it) {
         var card = document.createElement('div');
         card.className = 'list-card';
@@ -2577,9 +3194,9 @@
           '<div class="list-card__head">' +
             '<span class="badge type">' + Auth.esc(it.singer_name || it.singer_id) + '</span> ' +
             '<span class="list-card__submitter">by @' + Auth.esc(it.submitter_username || it.submitter_name) + '</span>' +
-            '<span class="list-card__year" style="margin-left:auto;">' + Auth.esc(it.created_at || '') + '</span>' +
+            '<span class="list-card__year list-card__year--push">' + Auth.esc(fmtAuditTime(it.created_at)) + '</span>' +
           '</div>';
-        var body = '<div class="list-card__title" style="margin: 10px 0 4px; font-size: var(--fs-lg);">“' + Auth.esc(it.content) + '”</div>';
+        var body = '<div class="list-card__title list-card__title--quote">“' + Auth.esc(it.content) + '”</div>';
         var reject = it.reject_reason ? '<div class="list-card__reject">驳回原因: ' + Auth.esc(it.reject_reason) + '</div>' : '';
 
         var actions = '<div class="list-card__actions">';
@@ -2610,105 +3227,296 @@
         actions += '</div>';
 
         card.innerHTML = head + body + reject + actions;
-        box.appendChild(card);
-      });
 
-      // 绑定操作按键
-      Array.prototype.forEach.call(box.querySelectorAll('[data-act]'), function (btn) {
-        btn.addEventListener('click', function () {
-          var act = btn.getAttribute('data-act');
-          var id = btn.getAttribute('data-id');
-          if (act === 'approve-intro') {
-            Auth.request('PATCH', '/api/singer-intros/' + encodeURIComponent(id), { action: 'approve' })
-              .then(function (res) {
-                if (res.ok) {
-                  if (window.AppDialog && AppDialog.toast) AppDialog.toast('已审核通过并入库', { type: 'success' });
-                  loadIntros(status, singer, box);
-                } else {
-                  if (window.AppDialog) AppDialog.alert((res.data && res.data.error) || '操作失败', { title: '操作失败' });
-                }
-              });
-          } else if (act === 'reject-intro') {
-            var doReject = function (reason) {
-              if (reason === null) return;
-              Auth.request('PATCH', '/api/singer-intros/' + encodeURIComponent(id), { action: 'reject', reject_reason: reason })
+        Array.prototype.forEach.call(card.querySelectorAll('[data-act]'), function (btn) {
+          btn.addEventListener('click', function () {
+            var act = btn.getAttribute('data-act');
+            var id = btn.getAttribute('data-id');
+            if (act === 'approve-intro') {
+              btn.disabled = true;
+              Auth.request('PATCH', '/api/singer-intros/' + encodeURIComponent(id), { action: 'approve' })
                 .then(function (res) {
                   if (res.ok) {
-                    if (window.AppDialog && AppDialog.toast) AppDialog.toast('已驳回该条微简介', { type: 'info' });
-                    loadIntros(status, singer, box);
+                    if (window.AppDialog && AppDialog.toast) AppDialog.toast('已审核通过并入库', { type: 'success' });
+                    removeIntroCard(card);
                   } else {
-                    if (window.AppDialog) AppDialog.alert((res.data && res.data.error) || '操作失败', { title: '操作失败' });
+                    btn.disabled = false;
+                    if (window.AppDialog) AppDialog.toast((res.data && res.data.error) || '操作失败', { type: 'error' });
                   }
-                });
-            };
-            if (window.AppDialog && AppDialog.prompt) {
-              AppDialog.prompt({
-                title: '驳回微简介',
-                message: '请输入驳回原因，将反馈给提交用户：',
-                placeholder: '如：含有不当言论或与歌手明显无关...',
-                confirmText: '确认驳回',
-                danger: true
-              }).then(doReject);
-            } else {
-              doReject(prompt('驳回原因:'));
-            }
-          } else if (act === 'del-intro') {
-            var doDel = function () {
-              Auth.request('DELETE', '/api/singer-intros/' + encodeURIComponent(id))
+                }).catch(function () { btn.disabled = false; });
+            } else if (act === 'reject-intro') {
+              var doReject = function (reason) {
+                if (reason === null) return;
+                btn.disabled = true;
+                Auth.request('PATCH', '/api/singer-intros/' + encodeURIComponent(id), { action: 'reject', reject_reason: reason })
+                  .then(function (res) {
+                    if (res.ok) {
+                      if (window.AppDialog && AppDialog.toast) AppDialog.toast('已驳回该条微简介', { type: 'info' });
+                      removeIntroCard(card);
+                    } else {
+                      btn.disabled = false;
+                      if (window.AppDialog) AppDialog.toast((res.data && res.data.error) || '操作失败', { type: 'error' });
+                    }
+                  }).catch(function () { btn.disabled = false; });
+              };
+              if (window.AppDialog && AppDialog.prompt) {
+                AppDialog.prompt({
+                  message: '请输入驳回原因，将反馈给提交用户：',
+                  placeholder: '如：含有不当言论或与歌手明显无关...',
+                  confirmText: '确认驳回',
+                  danger: true
+                }).then(doReject);
+              }
+            } else if (act === 'del-intro') {
+              var doDel = function () {
+                btn.disabled = true;
+                Auth.request('DELETE', '/api/singer-intros/' + encodeURIComponent(id))
+                  .then(function (res) {
+                    if (res.ok) {
+                      if (window.AppDialog && AppDialog.toast) AppDialog.toast('已移入回收站', { type: 'info' });
+                      removeIntroCard(card);
+                    } else {
+                      btn.disabled = false;
+                      if (window.AppDialog) AppDialog.toast((res.data && res.data.error) || '操作失败', { type: 'error' });
+                    }
+                  }).catch(function () { btn.disabled = false; });
+              };
+              if (window.AppDialog && AppDialog.confirm) {
+                AppDialog.confirm({
+                  message: '确定将该条微简介移入回收站吗？',
+                  confirmText: '移入回收站',
+                  danger: true
+                }).then(function (ok) { if (ok) doDel(); });
+              }
+            } else if (act === 'restore-intro') {
+              btn.disabled = true;
+              Auth.request('PATCH', '/api/singer-intros/' + encodeURIComponent(id), { action: 'approve' })
                 .then(function (res) {
                   if (res.ok) {
-                    if (window.AppDialog && AppDialog.toast) AppDialog.toast('已移入回收站', { type: 'info' });
-                    loadIntros(status, singer, box);
+                    if (window.AppDialog && AppDialog.toast) AppDialog.toast('已恢复为已通过状态', { type: 'success' });
+                    removeIntroCard(card);
                   } else {
-                    if (window.AppDialog) AppDialog.alert((res.data && res.data.error) || '操作失败', { title: '操作失败' });
+                    btn.disabled = false;
+                    if (window.AppDialog) AppDialog.toast((res.data && res.data.error) || '操作失败', { type: 'error' });
                   }
-                });
-            };
-            if (window.AppDialog && AppDialog.confirm) {
-              AppDialog.confirm({
-                title: '移入回收站',
-                message: '确定将该条微简介移入回收站吗？',
-                confirmText: '移入回收站',
-                danger: true
-              }).then(function (ok) { if (ok) doDel(); });
-            } else if (confirm('移入回收站？')) {
-              doDel();
+                }).catch(function () { btn.disabled = false; });
+            } else if (act === 'purge-intro') {
+              var doPurge = function () {
+                btn.disabled = true;
+                Auth.request('DELETE', '/api/singer-intros/' + encodeURIComponent(id))
+                  .then(function (res) {
+                    if (res.ok) {
+                      if (window.AppDialog && AppDialog.toast) AppDialog.toast('已彻底删除', { type: 'info' });
+                      removeIntroCard(card);
+                    } else {
+                      btn.disabled = false;
+                      if (window.AppDialog) AppDialog.toast((res.data && res.data.error) || '操作失败', { type: 'error' });
+                    }
+                  }).catch(function () { btn.disabled = false; });
+              };
+              if (window.AppDialog && AppDialog.confirm) {
+                AppDialog.confirm({
+                  message: '确定彻底删除该微简介吗？操作不可恢复。',
+                  confirmText: '彻底删除',
+                  danger: true
+                }).then(function (ok) { if (ok) doPurge(); });
+              }
             }
-          } else if (act === 'restore-intro') {
-            Auth.request('PATCH', '/api/singer-intros/' + encodeURIComponent(id), { action: 'approve' })
-              .then(function (res) {
-                if (res.ok) {
-                  if (window.AppDialog && AppDialog.toast) AppDialog.toast('已恢复为已通过状态', { type: 'success' });
-                  loadIntros(status, singer, box);
-                }
-              });
-          } else if (act === 'purge-intro') {
-            var doPurge = function () {
-              Auth.request('DELETE', '/api/singer-intros/' + encodeURIComponent(id))
-                .then(function (res) {
-                  if (res.ok) {
-                    if (window.AppDialog && AppDialog.toast) AppDialog.toast('已彻底删除', { type: 'info' });
-                    loadIntros(status, singer, box);
-                  }
-                });
-            };
-            if (window.AppDialog && AppDialog.confirm) {
-              AppDialog.confirm({
-                title: '彻底删除',
-                message: '确定彻底删除该微简介吗？操作不可恢复。',
-                confirmText: '彻底删除',
-                danger: true
-              }).then(function (ok) { if (ok) doPurge(); });
-            } else if (confirm('彻底删除？')) {
-              doPurge();
-            }
-          }
+          });
         });
+
+        frag.appendChild(card);
       });
+      box.appendChild(frag);
     }).catch(function () {
+      if (seq !== introsReqSeq || current !== 'intros') return;
       renderError(box, '微简介加载失败，请检查网络或重新登录', function () {
         loadIntros(status, singer, box);
       });
+    });
+  }
+
+  var _changelogCache = null;
+
+  function parseChangelogMd(md) {
+    var weeks = [];
+    var curWeek = null;
+    var curCat = null;
+    String(md || '').split(/\r?\n/).forEach(function (rawLine) {
+      var line = rawLine.trim();
+      if (!line || line === '---') return;
+      var wm = line.match(/^##\s+\[?([^\]]+)\]?$/);
+      if (wm) {
+        curWeek = { range: wm[1].trim(), cats: [] };
+        weeks.push(curWeek);
+        curCat = null;
+        return;
+      }
+      var cm = line.match(/^###\s+(.+)$/);
+      if (cm && curWeek) {
+        curCat = { title: cm[1].trim(), items: [] };
+        curWeek.cats.push(curCat);
+        return;
+      }
+      var im = line.match(/^-\s+(.+)$/);
+      if (im && curWeek) {
+        if (!curCat) {
+          curCat = { title: '更新记录', items: [] };
+          curWeek.cats.push(curCat);
+        }
+        var text = im[1].trim();
+        var hash = '';
+        var hm = text.match(/\s*\(`([a-f0-9]{6,12})`\)\s*$/);
+        if (hm) {
+          hash = hm[1];
+          text = text.slice(0, text.length - hm[0].length).trim();
+        }
+        var scope = '';
+        var sm = text.match(/^\*\*([^*]+)\*\*:\s*(.+)$/);
+        if (sm) {
+          scope = sm[1].trim();
+          text = sm[2].trim();
+        }
+        curCat.items.push({ scope: scope, text: text, hash: hash });
+      }
+    });
+    return weeks;
+  }
+
+  function renderChangelog(box, weeks, query) {
+    var q = String(query || '').trim().toLowerCase();
+    var filteredWeeks = [];
+    var totalItems = 0;
+    weeks.forEach(function (w) {
+      var cats = [];
+      w.cats.forEach(function (c) {
+        var items = q
+          ? c.items.filter(function (it) {
+              return (it.scope + ' ' + it.text + ' ' + it.hash + ' ' + w.range + ' ' + c.title).toLowerCase().indexOf(q) !== -1;
+            })
+          : c.items;
+        if (items.length) {
+          cats.push({ title: c.title, items: items });
+          totalItems += items.length;
+        }
+      });
+      if (cats.length) filteredWeeks.push({ range: w.range, cats: cats });
+    });
+
+    var listWrap = box.querySelector('#changelog-list');
+    var countEl = box.querySelector('#changelog-count');
+    if (countEl) countEl.textContent = filteredWeeks.length + ' 期 · ' + totalItems + ' 条记录';
+    if (!listWrap) return;
+
+    if (!filteredWeeks.length) {
+      listWrap.innerHTML = '<p class="empty">' + (q ? '未匹配到相关更新记录。' : '暂无更新日志。') + '</p>';
+      return;
+    }
+
+    listWrap.innerHTML = filteredWeeks.map(function (w) {
+      var catsHtml = w.cats.map(function (c) {
+        var itemsHtml = c.items.map(function (it) {
+          return '<li class="changelog-item">' +
+            (it.scope ? '<span class="changelog-scope">' + Auth.esc(it.scope) + '</span>' : '') +
+            '<span class="changelog-text">' + Auth.esc(it.text) + '</span>' +
+            (it.hash ? '<code class="changelog-hash">' + Auth.esc(it.hash) + '</code>' : '') +
+          '</li>';
+        }).join('');
+        return '<div class="changelog-cat">' +
+          '<h4 class="changelog-cat__title">' + Auth.esc(c.title) + '</h4>' +
+          '<ul class="changelog-items">' + itemsHtml + '</ul>' +
+        '</div>';
+      }).join('');
+      return '<section class="changelog-week">' +
+        '<header class="changelog-week__head">' +
+          '<h3 class="changelog-week__range">' + Auth.esc(w.range) + '</h3>' +
+        '</header>' +
+        catsHtml +
+      '</section>';
+    }).join('');
+  }
+
+  function loadChangelog(box) {
+    if (!box) return;
+    box.hidden = false;
+    function mount(weeks) {
+      box.innerHTML =
+        '<div class="changelog-bar">' +
+          '<input type="search" id="changelog-search" class="input changelog-search" placeholder="搜索更新内容、模块或 commit 哈希…">' +
+          '<span id="changelog-count" class="changelog-count"></span>' +
+        '</div>' +
+        '<div id="changelog-list"></div>';
+      var inp = box.querySelector('#changelog-search');
+      renderChangelog(box, weeks, '');
+      if (inp) {
+        inp.addEventListener('input', function () {
+          renderChangelog(box, weeks, inp.value);
+        });
+      }
+    }
+    if (_changelogCache) {
+      mount(_changelogCache);
+      return;
+    }
+    box.innerHTML = '<p class="empty">加载更新日志…</p>';
+    fetch('/changelog.md', { cache: 'no-store' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.text();
+      })
+      .then(function (md) {
+        _changelogCache = parseChangelogMd(md);
+        mount(_changelogCache);
+      })
+      .catch(function () {
+        renderError(box, '更新日志加载失败，请重试', function () {
+          _changelogCache = null;
+          loadChangelog(box);
+        });
+      });
+  }
+
+  /** 同步审核子栏显隐(状态分段 + 搜索框 + 歌手分类条) */
+  function syncSubbarVisibility() {
+    var subbar = document.getElementById('review-subbar');
+    var searchBox = document.getElementById('review-searchbox');
+    var singerBar = document.getElementById('review-singer-bar');
+    var showSub = (current === 'submissions' || current === 'intros');
+    if (subbar) subbar.hidden = !showSub;
+    if (searchBox) searchBox.hidden = (current !== 'submissions');
+    if (singerBar) singerBar.hidden = !showSub;
+    renderStatusCounts();
+  }
+
+  /** 进入审核工作台(首屏同帧就绪:并行拉歌手列表 + 轻量计数 + 默认状态第 1 页,全部就绪后再揭露 #review-box) */
+  function enterReviewWorkspace() {
+    var gate = document.getElementById('admin-gate');
+    var reviewBox = document.getElementById('review-box');
+    var listBox = document.getElementById('review-list');
+    syncSubbarVisibility();
+    var seq = ++listReqSeq;
+    return Promise.all([
+      loadSingersBrief(),
+      fetchCounts(statusSel, statusSinger),
+      fetchReviewPage({ status: statusSel, singer: statusSinger, q: searchQuery, offset: 0, limit: PAGE_SIZE })
+        .catch(function (err) { return { __err: (err && err.message) || '演出列表加载失败' }; })
+    ]).then(function (res) {
+      if (seq !== listReqSeq) return;
+      renderStatusCounts();
+      renderSingerBar();
+      var pageData = res[2];
+      if (listBox) {
+        if (pageData && pageData.__err) {
+          renderError(listBox, pageData.__err, function () { load(); });
+          setSelAllVisible(false);
+          updateBatchBar();
+          updateListMetaAndPager();
+        } else {
+          renderReviewPage(statusSel, pageData, listBox, false);
+        }
+      }
+      if (gate) gate.hidden = true;
+      if (reviewBox) reviewBox.hidden = false;
     });
   }
 
@@ -2720,68 +3528,74 @@
     var singerBox = document.getElementById('singer-manager');
     var statsBox = document.getElementById('stats-panel');
     var auditBox = document.getElementById('audit-box');
+    var changelogBox = document.getElementById('changelog-box');
     var analyticsBox = document.getElementById('analytics-panel');
-    if (!listBox || !tagBox) return;
-    // 「演出提交」与「微简介」栏目条(状态分段 + 歌手筛选)
-    var subbar = document.getElementById('review-subbar');
-    if (subbar) subbar.hidden = (current !== 'submissions' && current !== 'intros');
-    if (current === 'submissions' || current === 'intros') ensureSingerFilter();
+    if (!listBox || !tagBox) return Promise.resolve();
+
+    syncSubbarVisibility();
+    updateListMetaAndPager();
     if (songBox) songBox.hidden = true;
     if (singerBox) singerBox.hidden = true;
     if (statsBox) statsBox.hidden = true;
     if (auditBox) auditBox.hidden = true;
+    if (changelogBox) changelogBox.hidden = true;
     if (analyticsBox) analyticsBox.hidden = true;
+
     if (current === 'intros') {
       tagBox.hidden = true; listBox.hidden = false;
-      loadIntros(statusSel, statusSinger, listBox);
-      return;
+      return Promise.all([
+        loadSingersBrief().then(function () { renderSingerBar(); }),
+        loadIntros(statusSel, statusSinger, listBox)
+      ]);
+    }
+    if (current === 'comments') {
+      tagBox.hidden = true; listBox.hidden = false;
+      return Promise.resolve(loadReviewComments(listBox));
     }
     if (current === 'users') {
       tagBox.hidden = true; listBox.hidden = false;
-      listBox.innerHTML = '<p class="empty">加载中…</p>';
-      loadUsers(listBox);
-      return;
+      return loadUsers(listBox);
     }
     if (current === 'tags') {
       listBox.hidden = true;
       if (songBox) songBox.hidden = true;
-      loadTagManager();
-      return;
+      return Promise.resolve(loadTagManager());
     }
     if (current === 'songs') {
       tagBox.hidden = true; listBox.hidden = true;
       if (songBox) songBox.hidden = false;
-      loadSongManager();
-      return;
+      return Promise.resolve(loadSongManager());
     }
     if (current === 'singers') {
       tagBox.hidden = true; listBox.hidden = true;
-      loadSingerManager();
-      return;
+      return Promise.resolve(loadSingerManager());
     }
     if (current === 'stats') {
       tagBox.hidden = true; listBox.hidden = true;
-      loadStats();
-      return;
+      return Promise.resolve(loadStats());
     }
     if (current === 'analytics') {
       tagBox.hidden = true; listBox.hidden = true;
-      loadAnalytics();
-      return;
+      return Promise.resolve(loadAnalytics());
     }
     if (current === 'audit') {
       tagBox.hidden = true; listBox.hidden = true;
-      loadAudit(auditBox);
-      return;
+      return Promise.resolve(loadAudit(auditBox));
+    }
+    if (current === 'changelog') {
+      tagBox.hidden = true; listBox.hidden = true;
+      return Promise.resolve(loadChangelog(changelogBox));
     }
     tagBox.hidden = true; listBox.hidden = false;
-    loadList(statusSel, listBox);
+    return Promise.all([
+      loadSingersBrief().then(function () { renderSingerBar(); }),
+      fetchCounts(statusSel, statusSinger).then(function () { renderStatusCounts(); renderSingerBar(); }),
+      loadList(statusSel, listBox)
+    ]);
   }
 
   document.addEventListener('DOMContentLoaded', function () {
     Auth.renderAuthLink(document.getElementById('auth-link'));
-    // 输密码期间就开始拉数据(geoguide 模式):不等解锁,先 fire 预加载
-    preloadNow();
 
     Auth.me().then(function (u) {
       if (u && u.role === 'admin') me = u;
@@ -2791,7 +3605,7 @@
         return;
       }
       if (!u.admin_auth) {
-        // 审核密码门:输入 ADMIN_PASSWORD 解锁(12 小时内有效)
+        // 审核密码门:未解锁前不发任何 /api/review 请求,避免无意义 403
         gate.innerHTML =
           '<form class="auth-box" id="admin-pw-form">' +
             '<h3 class="auth-title">审核密码</h3>' +
@@ -2807,31 +3621,27 @@
 
         var doUnlock = function (ev) {
           if (ev && ev.preventDefault) ev.preventDefault();
+          if (pwMsg) pwMsg.hidden = true;
           var pw = pwInput.value;
           if (!pw) {
-            pwMsg.textContent = '请输入审核密码';
-            pwMsg.hidden = false;
+            if (window.AppDialog && AppDialog.toast) AppDialog.toast('请输入审核密码', { type: 'warning' });
             pwInput.focus();
             return;
           }
           pwBtn.disabled = true;
           Auth.request('POST', '/api/auth/admin-auth', { password: pw }).then(function (r) {
-            pwBtn.disabled = false;
             if (r.ok) {
-              // 直接进入并加载,不整页 reload:预加载数据在输密码期间已就绪(或兜底即时重拉)
-              gate.hidden = true;
-              document.getElementById('review-box').hidden = false;
-              load();
+              // 同帧并行拉取首屏数据后再揭露工作台
+              enterReviewWorkspace().finally(function () { pwBtn.disabled = false; });
             } else {
-              pwMsg.textContent = (r.data && r.data.error) || '密码错误';
-              pwMsg.hidden = false;
+              pwBtn.disabled = false;
+              if (window.AppDialog && AppDialog.toast) AppDialog.toast((r.data && r.data.error) || '密码错误', { type: 'error' });
               pwInput.focus();
               pwInput.select();
             }
           }).catch(function () {
             pwBtn.disabled = false;
-            pwMsg.textContent = '网络错误，请稍后重试';
-            pwMsg.hidden = false;
+            if (window.AppDialog && AppDialog.toast) AppDialog.toast('网络错误，请稍后重试', { type: 'error' });
           });
         };
 
@@ -2839,6 +3649,7 @@
         pwBtn.addEventListener('click', doUnlock);
         pwInput.addEventListener('keydown', function (ev) {
           if (ev.key === 'Enter') {
+            if (ev.isComposing || ev.keyCode === 229) return;
             ev.preventDefault();
             doUnlock();
           }
@@ -2846,57 +3657,144 @@
         setTimeout(function () { if (pwInput) pwInput.focus(); }, 50);
         return;
       }
-      gate.hidden = true;
-      document.getElementById('review-box').hidden = false;
-      load();
+      enterReviewWorkspace();
     });
 
     var tabs = document.getElementById('review-tabs');
     if (tabs) tabs.addEventListener('click', function (e) {
       var btn = e.target.closest('.review-tab');
       if (!btn) return;
-      current = btn.getAttribute('data-module');
+      var next = btn.getAttribute('data-module');
+      if (next === current) return; // 点当前已激活栏目不重复加载
+      current = next;
       Array.prototype.forEach.call(tabs.querySelectorAll('.review-tab'), function (t) {
         t.classList.toggle('active', t === btn);
       });
       load();
     });
 
-    // ↻ 刷新:局部重拉当前模块(清预载/目录缓存,不整页 reload——仿 geoguide disableWhile)
+    // ↻ 刷新:局部重拉当前模块,按钮禁用态严格跟随真实异步请求结束
     var reloadBtn = document.getElementById('review-reload-btn');
     if (reloadBtn) {
+      var reloadOrigHtml = reloadBtn.innerHTML;
       reloadBtn.addEventListener('click', function () {
+        if (reloadBtn.disabled) return;
         reloadBtn.disabled = true;
-        var oldHtml = reloadBtn.innerHTML;
         reloadBtn.textContent = '刷新中…';
-        Object.keys(_preload).forEach(function (k) { delete _preload[k]; });
-        tagCache = {}; _singersCache = null;
-        load();
-        setTimeout(function () { reloadBtn.disabled = false; reloadBtn.innerHTML = oldHtml; }, 500);
+        tagCache = {}; _singersCache = null; _reviewCommentsCache = null; _changelogCache = null;
+        Promise.resolve(load()).finally(function () {
+          reloadBtn.disabled = false;
+          reloadBtn.innerHTML = reloadOrigHtml;
+        });
       });
     }
 
-    /* ---------- 「演出提交」栏目:状态切换 + 歌手筛选 ---------- */
+    /* ---------- 「演出提交」栏目:状态切换 + 歌手分类胶囊 + 防抖搜索 + 分页 ---------- */
     var statusBar = document.getElementById('review-status');
     if (statusBar) {
       statusBar.addEventListener('click', function (e) {
         var b = e.target.closest('.review-status__seg');
         if (!b) return;
-        if (b.getAttribute('data-status') === statusSel) return; // 点当前状态不重载
-        statusSel = b.getAttribute('data-status');
+        var nextSt = b.getAttribute('data-status');
+        if (nextSt === statusSel) return;
+        statusSel = nextSt;
+        _lastBatchStatus = null;
         Array.prototype.forEach.call(statusBar.querySelectorAll('.review-status__seg'), function (t) {
           t.classList.toggle('active', t === b);
         });
         load();
       });
     }
-    var singerSel = document.getElementById('review-singer');
-    if (singerSel) {
-      singerSel.addEventListener('change', function () {
-        var v = singerSel.value || '';
+
+    var singerBar = document.getElementById('review-singer-bar');
+    if (singerBar) {
+      singerBar.addEventListener('click', function (e) {
+        var chip = e.target.closest('.review-singer-chip');
+        if (!chip) return;
+        var v = chip.getAttribute('data-singer') || '';
         if (v === statusSinger) return;
         statusSinger = v;
-        load();
+        renderSingerBar();
+        if (current === 'submissions') {
+          resetBatchUI();
+          var listBox = document.getElementById('review-list');
+          fetchCounts(statusSel, statusSinger).then(function () { renderStatusCounts(); renderSingerBar(); });
+          if (listBox) loadList(statusSel, listBox);
+        } else if (current === 'intros') {
+          var lb = document.getElementById('review-list');
+          if (lb) loadIntros(statusSel, statusSinger, lb);
+        }
+      });
+    }
+
+    // 搜索框(.searchbox):250ms 防抖 + IME 组合输入保护(isComposing / keyCode === 229) + Esc 清空
+    var searchInput = document.getElementById('review-search');
+    var searchClear = document.getElementById('review-search-clear');
+    var searchTimer = null;
+    var searchComposing = false;
+
+    function syncSearchClear() {
+      if (searchClear && searchInput) searchClear.hidden = !searchInput.value;
+    }
+    function applySearch(immediate) {
+      if (!searchInput) return;
+      var raw = searchInput.value;
+      var next = raw.trim();
+      syncSearchClear();
+      if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+      var fire = function () {
+        searchTimer = null;
+        if (next === searchQuery && raw === searchQueryRaw) return;
+        searchQuery = next;
+        searchQueryRaw = raw.trim();
+        if (current === 'submissions') {
+          resetBatchUI();
+          var listBox = document.getElementById('review-list');
+          if (listBox) loadList(statusSel, listBox);
+        }
+      };
+      if (immediate) fire();
+      else searchTimer = setTimeout(fire, 250);
+    }
+
+    if (searchInput) {
+      searchInput.addEventListener('compositionstart', function () { searchComposing = true; });
+      searchInput.addEventListener('compositionend', function () {
+        searchComposing = false;
+        applySearch(false);
+      });
+      searchInput.addEventListener('input', function () {
+        syncSearchClear();
+        if (!searchComposing) applySearch(false);
+      });
+      searchInput.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          if (ev.isComposing || ev.keyCode === 229) return;
+          applySearch(true);
+        } else if (ev.key === 'Escape' && searchInput.value) {
+          ev.preventDefault();
+          searchInput.value = '';
+          applySearch(true);
+        }
+      });
+    }
+    if (searchClear && searchInput) {
+      searchClear.addEventListener('click', function () {
+        searchInput.value = '';
+        searchInput.focus();
+        applySearch(true);
+      });
+    }
+
+    // 底部「加载更多」分页按钮
+    var loadMoreBtn = document.getElementById('review-load-more');
+    if (loadMoreBtn) {
+      loadMoreBtn.addEventListener('click', function () {
+        var listBox = document.getElementById('review-list');
+        if (listBox && current === 'submissions' && listState.hasMore && !listState.loadingMore) {
+          loadList(statusSel, listBox, { append: true });
+        }
       });
     }
 
@@ -2906,7 +3804,7 @@
     var anReload = document.getElementById('analytics-reload');
     if (anReload) anReload.addEventListener('click', function () { loadAnalytics(); });
 
-    /* ---------- 批量通过 / 驳回(仅待审核列表;全选 + 底部批量条) ---------- */
+    /* ---------- 全 5 态批量操作(全选当前已加载 + 底部动态批量条 + 原地无闪移除) ---------- */
     var selAllCb = document.getElementById('review-selall-cb');
     if (selAllCb) {
       selAllCb.addEventListener('change', function () {
@@ -2922,78 +3820,104 @@
         updateBatchBar();
       });
     }
-    /** 分批执行(后端单次上限 50,前端切成 ≤50 一组逐串跑;单串失败不中断) */
+
+    /** 分批执行(后端单次上限 50,前端切成 ≤50 一组逐串跑;收集成功处理的 ids 做原地移除) */
     function runBatch(ids, op, reason) {
+      var isIssue = (op === 'resolve' || op === 'dismiss');
+      var endpoint = isIssue ? '/api/review/issues' : '/api/review';
       var chunks = [];
       for (var i = 0; i < ids.length; i += 50) chunks.push(ids.slice(i, i + 50));
       var idx = 0;
+      var okIds = [];
+      var errCount = 0;
       return new Promise(function (resolve) {
         (function step() {
-          if (idx >= chunks.length) { resolve(); return; }
+          if (idx >= chunks.length) { resolve({ okIds: okIds, errCount: errCount }); return; }
           var ids0 = chunks[idx++];
-          Auth.request('PATCH', '/api/review', { action: 'batch', ids: ids0, op: op, reject_reason: reason }).then(function (r) {
-            if (!r.ok) alert((r.data && r.data.error) || '批量操作失败');
+          var payload = isIssue
+            ? { action: 'batch', ids: ids0.map(Number), op: op }
+            : { action: 'batch', ids: ids0, op: op, reject_reason: reason };
+          Auth.request('PATCH', endpoint, payload).then(function (r) {
+            if (r.ok) {
+              okIds = okIds.concat(ids0);
+            } else {
+              errCount++;
+              AppDialog.toast((r.data && r.data.error) || '批量操作失败', { type: 'error' });
+            }
             step();
-          }).catch(function () { alert('网络错误,请重试'); step(); });
+          }).catch(function () {
+            errCount++;
+            AppDialog.toast('网络错误，请重试', { type: 'error' });
+            step();
+          });
         })();
       });
     }
-    var bApprove = document.getElementById('review-batch-approve');
-    if (bApprove) {
-      bApprove.addEventListener('click', function () {
+
+    var batchActionsEl = document.getElementById('review-batch-actions');
+    if (batchActionsEl) {
+      batchActionsEl.addEventListener('click', function (e) {
+        var btn = e.target.closest('[data-batch-op]');
+        if (!btn || btn.disabled) return;
+        var op = btn.getAttribute('data-batch-op');
         var ids = selectedBatchIds();
         if (!ids.length) return;
-        var doBatchApprove = function () {
-          bApprove.disabled = true;
-          runBatch(ids, 'approve', '').then(function () {
-            bApprove.disabled = false;
-            if (window.AppDialog) AppDialog.toast('已批量通过 ' + ids.length + ' 条', { type: 'success' });
-            load();
+
+        var executeBatch = function (reason) {
+          btn.disabled = true;
+          runBatch(ids, op, reason || '').then(function (res) {
+            btn.disabled = false;
+            if (res.okIds.length) {
+              removeCardsInPlace(res.okIds);
+              var toastMap = {
+                approve: ['已批量通过 ' + res.okIds.length + ' 条', 'success'],
+                reject: ['已批量驳回 ' + res.okIds.length + ' 条', 'info'],
+                delete: ['已将 ' + res.okIds.length + ' 条移入回收站', 'info'],
+                restore: ['已批量恢复 ' + res.okIds.length + ' 条', 'success'],
+                purge: ['已彻底删除 ' + res.okIds.length + ' 条', 'info'],
+                resolve: ['已批量标记解决 ' + res.okIds.length + ' 条反馈', 'success'],
+                dismiss: ['已批量忽略 ' + res.okIds.length + ' 条反馈', 'info']
+              };
+              var t = toastMap[op];
+              if (t && window.AppDialog) AppDialog.toast(t[0], { type: t[1] });
+            }
           });
         };
-        if (window.AppDialog) {
-          AppDialog.confirm({
-            title: '批量通过',
-            message: '确认通过所选 ' + ids.length + ' 条提交吗？(草稿将合并进原条目)',
-            confirmText: '确认通过'
-          }).then(function (ok) { if (ok) doBatchApprove(); });
-        } else if (confirm('确认通过所选 ' + ids.length + ' 条?(草稿将合并进原条目)')) {
-          doBatchApprove();
-        }
-      });
-    }
-    var bReject = document.getElementById('review-batch-reject');
-    if (bReject) {
-      bReject.addEventListener('click', function () {
-        var ids = selectedBatchIds();
-        if (!ids.length) return;
-        var doBatchReject = function (reason) {
-          if (reason === null) return;
-          bReject.disabled = true;
-          runBatch(ids, 'reject', reason || '未说明').then(function () {
-            bReject.disabled = false;
-            if (window.AppDialog) AppDialog.toast('已批量驳回 ' + ids.length + ' 条', { type: 'info' });
-            load();
-          });
-        };
-        if (window.AppDialog) {
+
+        if (!window.AppDialog) return;
+        if (op === 'reject') {
           AppDialog.prompt({
-            title: '批量驳回',
             message: '请输入驳回原因（将统一应用于所选 ' + ids.length + ' 条）：',
             placeholder: '如：视频链接已失效...',
             multiline: true,
             confirmText: '确认驳回',
             danger: true
-          }).then(doBatchReject);
-        } else {
-          doBatchReject(prompt('驳回原因(应用于所选 ' + ids.length + ' 条):'));
+          }).then(function (reason) { if (reason !== null) executeBatch(reason || '未说明'); });
+          return;
+        }
+        var confirmCfg = {
+          approve: { message: '确认通过所选 ' + ids.length + ' 条提交吗？(草稿将合并进原条目)', confirmText: '确认通过', danger: false },
+          delete: { message: '确定将所选 ' + ids.length + ' 条移入回收站吗？7 天内可恢复，逾期自动彻底清除。', confirmText: '批量移入回收站', danger: true },
+          restore: { message: '确定恢复所选 ' + ids.length + ' 条提交吗？', confirmText: '确认恢复', danger: false },
+          purge: { message: '确定彻底删除所选 ' + ids.length + ' 条提交吗？此操作不可恢复，关联提案将一并清除。', confirmText: '彻底删除', danger: true },
+          resolve: { message: '确定将所选 ' + ids.length + ' 条问题反馈标记为已解决吗？', confirmText: '标记已解决', danger: false },
+          dismiss: { message: '确定忽略所选 ' + ids.length + ' 条问题反馈吗？', confirmText: '确认忽略', danger: true }
+        }[op];
+        if (confirmCfg) {
+          AppDialog.confirm(confirmCfg).then(function (ok) { if (ok) executeBatch(''); });
         }
       });
     }
+
     var bClear = document.getElementById('review-batch-clear');
     if (bClear) {
       bClear.addEventListener('click', function () {
-        resetBatchUI();
+        batchSel = {};
+        Array.prototype.forEach.call(document.querySelectorAll('#review-list .review-item__checkbox'), function (cb) {
+          cb.checked = false;
+        });
+        syncSelAll();
+        updateBatchBar();
       });
     }
   });

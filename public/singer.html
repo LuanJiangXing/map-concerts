@@ -3,12 +3,13 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="dark">
 <title>现场档案馆</title>
 <meta name="description" id="meta-description" content="歌手演出全纪录地图:演唱会 / 音乐节 / 现场视频、照片、剪辑的聚合档案。">
 <link rel="icon" href="/favicon.svg">
 <script src="/js/boot.js"></script>
 <link rel="stylesheet" href="/css/tokens.css">
-<link rel="stylesheet" href="/css/style.css">
+<link rel="stylesheet" href="/css/style.css?v=20261128b">
 <!-- 提前下载世界底图(1MB),避免地图比页面其他内容慢一拍 -->
 <link rel="preload" as="fetch" href="/images/world.svg" crossorigin>
 </head>
@@ -17,8 +18,9 @@
 <nav class="topnav"><div class="wrap">
   <a class="topnav__brand" href="/">现场档案馆</a>
   <span class="topnav__links">
-    <a href="/submit">提交演出</a>
-    <a href="/my-submissions">我的提交</a>
+    <a href="/#recent-updates">最新收录</a>
+    <a href="/submit" data-auth-only>提交演出</a>
+    <a href="/my-submissions" data-auth-only>我的提交</a>
     <span id="auth-link"></span>
     <button type="button" id="theme-toggle" class="theme-toggle" aria-label="切换到日间主题" aria-pressed="false" title="切换到日间主题"><svg class="theme-toggle__sun" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg><svg class="theme-toggle__moon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></button>
   </span>
@@ -27,10 +29,16 @@
 
 <header class="site-head">
   <div class="wrap">
+    <div id="today-banner" class="today-banner today-banner--singer" role="button" tabindex="0" aria-label="那年今日演出回顾" hidden>
+      <div class="today-banner__content">
+        <div class="today-banner__left">
+          <span class="today-banner__badge">那年今日</span>
+          <span class="today-banner__text" id="today-banner-text"></span>
+        </div>
+      </div>
+    </div>
     <p class="singer-crumb"><a class="back-link" href="/">← 全部歌手</a> <span id="singer-name"></span></p>
     <p id="singer-intro" class="singer-intro" hidden></p>
-    <h1 class="brand-zh">现场档案馆</h1>
-    <p class="brand-en">LIVE CONCERTS MAP</p>
     <div class="toolbar toolbar--search">
       <nav id="filters" class="filters" aria-label="按标签筛选"></nav>
       <div class="searchbox" id="searchbox">
@@ -44,6 +52,16 @@
                aria-label="搜索标题或城市" hidden>
         <button type="button" id="perf-search-clear" class="searchbox__clear" aria-label="清除搜索" hidden><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
+      <!-- 地图模式切换:城市分布 vs 巡演足迹 (鞋子图标) -->
+      <button type="button" id="map-mode-toggle" class="map-mode-toggle"
+              title="巡演足迹" aria-label="巡演足迹" aria-pressed="false" data-mode="distribution">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 6h5.4a1 1 0 0 1 .86.5l1.07 1.82a3 3 0 0 0 1.9 1.41l4.67 1.11a4 4 0 0 1 3.07 3.9v2.26a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1z"/>
+          <path d="M14 13l1-2"/>
+          <path d="M10 12l1.5-3"/>
+          <path d="M8 18v-1a4 4 0 0 0-4-4H3"/>
+        </svg>
+      </button>
       <!-- 年份跨度条(S4b):由 /js/yearbar.js 挂载,DOM 由 app.js 写入 -->
       <div id="stats" class="yearbar-host"></div>
     </div>
@@ -64,6 +82,22 @@
 </footer>
 <!-- /chrome:foot -->
 
+<div id="today-modal" class="today-modal" role="dialog" aria-modal="true" aria-labelledby="today-modal-title" hidden>
+  <div class="today-modal__backdrop" id="today-modal-backdrop"></div>
+  <div class="today-modal__dialog">
+    <header class="today-modal__head">
+      <div class="today-modal__title-group">
+        <span class="today-modal__badge">TODAY IN HISTORY</span>
+        <h2 id="today-modal-title" class="today-modal__title">那年今日 · <span id="today-modal-date"></span></h2>
+      </div>
+      <button type="button" id="today-modal-close" class="today-modal__close" aria-label="关闭"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+    </header>
+    <div class="today-modal__body">
+      <div id="today-modal-list" class="today-modal__list"></div>
+    </div>
+  </div>
+</div>
+
 <!-- 城市演出弹窗 -->
 <div id="modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-city">
   <div class="modal-backdrop"></div>
@@ -83,15 +117,15 @@
 </div>
 
 <script defer src="/js/china-province-seams.js"></script>
-<script defer src="/js/icons.js?v=20261023e"></script>
+<script defer src="/js/icons.js?v=20261107a"></script>
 <script defer src="/js/dialog.js"></script>
 <script defer src="/js/track-time.js"></script>
-<script defer src="/js/map.js?v=20261023e"></script>
-<script defer src="/js/modal.js?v=20261024b"></script>
+<script defer src="/js/map.js?v=20261128a"></script>
+<script defer src="/js/modal.js?v=20261128b"></script>
 <script defer src="/js/auth.js?v=20261024b"></script>
 <script defer src="/js/singer-tag-util.js"></script>
-<script defer src="/js/yearbar.js"></script>
-<script defer src="/js/app.js?v=20261024b"></script>
+<script defer src="/js/yearbar.js?v=20261104c"></script>
+<script defer src="/js/app.js?v=20261128a"></script>
 <script defer src="/js/analytics.js"></script>
 <script defer src="/js/theme.js"></script>
 </body>

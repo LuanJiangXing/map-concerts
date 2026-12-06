@@ -6,7 +6,8 @@
  *     admin → 草稿即刻自动通过(复用 review.applyApprove,同审核语义,不留待审)。
  */
 import {
-  json, readBody, requireUser, csrfCheck, checkRateLimit, attachLinks, attachTags, attachTracks,
+  json, readBody, requireUser, isAdminAuthed, csrfCheck, checkRateLimit,
+  attachLinks, attachTags, attachTracks, canonicalizeTracksFromTags, attachCredits,
   saveLinks, saveTracks, randomHex, nowStr, HttpError,
   softDeletePerf, restorePerf, purgePerf,
 } from './db.js';
@@ -15,7 +16,7 @@ import {
   SONG_CATEGORY, AUTO_CATEGORIES,
 } from './tags.js';
 import { applyApprove } from './review.js';
-import { rememberCity } from './cities.js';
+import { rememberCity, UNKNOWN_COORD, UNKNOWN_YEAR, normalizeGeoOut } from './cities.js';
 
 const TYPE_WHITELIST = ['演唱会', '音乐节', '歌友会', '签售', '其他'];
 const MAX_LINKS = 10;
@@ -111,31 +112,82 @@ function str(v, max, label) {
   return s;
 }
 
-async function validateSubmission(b, env) {
+/** 标准化日期串:将 '20010101' / '2001-1-1' / '2001/1/1' / '2001.1.1' 统一为 'YYYY-MM-DD',
+ *  '2001-1' 统一为 'YYYY-MM';纯年份 '2001' 或空串/文字保持原样。 */
+export function normalizeDate(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return '';
+  let m = /^(\d{4})(\d{2})(\d{2})$/.exec(s);
+  if (m) {
+    const mo = Number(m[2]), d = Number(m[3]);
+    if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) return `${m[1]}-${m[2]}-${m[3]}`;
+  }
+  m = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/.exec(s);
+  if (m) {
+    const mo = Number(m[2]), d = Number(m[3]);
+    if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      return `${m[1]}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+  m = /^(\d{4})[-/.](\d{1,2})$/.exec(s);
+  if (m) {
+    const mo = Number(m[2]);
+    if (mo >= 1 && mo <= 12) return `${m[1]}-${String(mo).padStart(2, '0')}`;
+  }
+  return s;
+}
+
+async function validateSubmission(b, env, opts = {}) {
+  const allowInactiveSinger = Boolean(opts && opts.allowInactiveSinger);
+  const rawYearEmpty = (b.year === '' || b.year == null);
   const out = {
     singer: str(b.singer, 30, '歌手'),
-    year: Number(b.year),
-    date: str(b.date, 20, '日期'),
+    year: rawYearEmpty ? UNKNOWN_YEAR : Number(b.year),
+    date: normalizeDate(str(b.date, 20, '日期')),
     title: str(b.title, 50, '标题'),
     type: str(b.type, 20, '形式'), // 2026-09-10 起必填(原为非法/缺省静默回落 '其他',会给人「不填=演唱会/其他」的错觉)
     venue: str(b.venue, 100, '场馆'),
     city: str(b.city, 50, '城市'),
-    lat: Number(b.lat),
-    lng: Number(b.lng),
+    lat: (b.lat === '' || b.lat == null) ? NaN : Number(b.lat),
+    lng: (b.lng === '' || b.lng == null) ? NaN : Number(b.lng),
     note: str(b.note, 500, '备注'),
   };
   if (!out.singer) throw new HttpError(400, '歌手必填');
-  // 歌手必须存在于 active singers(去掉 'david-tao' 硬编码回退)
-  const { results: singers } = await env.DB.prepare(
-    'SELECT id FROM singers WHERE id = ? AND active = 1'
-  ).bind(out.singer).all();
-  if (!singers[0]) throw new HttpError(400, '歌手不存在或未激活');
+  // 普通用户仅允许向已上线歌手(active=1)提交;已解锁管理员可向停用/筹备中歌手预收录演出
+  const singerSql = allowInactiveSinger
+    ? 'SELECT id FROM singers WHERE id = ?'
+    : 'SELECT id FROM singers WHERE id = ? AND active = 1';
+  const { results: singers } = await env.DB.prepare(singerSql).bind(out.singer).all();
+  if (!singers[0]) throw new HttpError(400, allowInactiveSinger ? '歌手不存在' : '歌手不存在或未激活');
   if (!out.title) throw new HttpError(400, '标题必填');
-  if (!out.city) throw new HttpError(400, '城市必填');
   if (!TYPE_WHITELIST.includes(out.type)) throw new HttpError(400, '形式必填,须为:演唱会 / 音乐节 / 歌友会 / 签售 / 其他');
-  if (!Number.isFinite(out.year) || out.year < 1900 || out.year > 2100) throw new HttpError(400, '年份需在 1900-2100');
-  if (!Number.isFinite(out.lat) || out.lat < -90 || out.lat > 90) throw new HttpError(400, '纬度需在 -90~90');
-  if (!Number.isFinite(out.lng) || out.lng < -180 || out.lng > 180) throw new HttpError(400, '经度需在 -180~180');
+  if (rawYearEmpty) {
+    // 年份留空时，若日期带 4 位合法年份则顺带派生，否则落库哨兵 0（年份待考）
+    const dm = /^(\d{4})(?:[-/.]|$)/.exec(out.date);
+    const dy = dm ? Number(dm[1]) : 0;
+    out.year = (dy >= 1900 && dy <= 2100) ? dy : UNKNOWN_YEAR;
+  } else if (!Number.isInteger(out.year) || out.year < 1900 || out.year > 2100) {
+    throw new HttpError(400, '年份需在 1900-2100（不详请留空）');
+  }
+
+  if (!out.city) {
+    // 城市留空 = 地点待考：落库哨兵坐标(999)，不落地图假点
+    out.lat = UNKNOWN_COORD;
+    out.lng = UNKNOWN_COORD;
+  } else {
+    // 已填城市但经纬度未传或无效时，若城市存在于 city_coords 库中则自动回填兜底
+    if (!Number.isFinite(out.lat) || !Number.isFinite(out.lng)) {
+      const { results: cc } = await env.DB.prepare(
+        'SELECT lat, lng FROM city_coords WHERE city = ?'
+      ).bind(out.city).all();
+      if (cc[0] && Number.isFinite(Number(cc[0].lat)) && Number.isFinite(Number(cc[0].lng))) {
+        out.lat = Number(cc[0].lat);
+        out.lng = Number(cc[0].lng);
+      }
+    }
+    if (!Number.isFinite(out.lat) || out.lat < -90 || out.lat > 90) throw new HttpError(400, '已填写城市时，纬度需在 -90~90（或留空城市作为地点待考）');
+    if (!Number.isFinite(out.lng) || out.lng < -180 || out.lng > 180) throw new HttpError(400, '已填写城市时，经度需在 -180~180（或留空城市作为地点待考）');
+  }
 
   const linksArr = Array.isArray(b.links) ? b.links : [];
   if (linksArr.length > MAX_LINKS) throw new HttpError(400, '链接最多 10 条');
@@ -358,9 +410,10 @@ export async function handleSubmissions(request, env, url) {
 async function handleCreate(request, env, user) {
   await checkRateLimit(env, 'sub:' + user.id, 'submit', 300, 5);
   const body = await readBody(request);
-  const data = await validateSubmission(body, env);
+  const isAdmin = user.role === 'admin';
+  const data = await validateSubmission(body, env, { allowInactiveSinger: isAdmin });
   const id = 'sub-' + Date.now().toString(36) + '-' + randomHex(4);
-  const status = user.role === 'admin' ? 'approved' : 'pending';
+  const status = (isAdmin && body.force_pending !== true) ? 'approved' : 'pending';
   const reviewedAt = status === 'approved' ? nowStr() : null;
   await env.DB.prepare(
     `INSERT INTO performances (id, singer, year, date, title, type, venue, city, lat, lng, verified, note, status, user_id, reviewed_at)
@@ -386,7 +439,8 @@ async function handleEdit(request, env, user, id) {
   if (!target || Number(target.is_deleted)) throw new HttpError(404, '条目不存在');
 
   const body = await readBody(request);
-  const data = await validateSubmission(body, env);
+  const isAdmin = user.role === 'admin';
+  const data = await validateSubmission(body, env, { allowInactiveSinger: isAdmin });
   const selected = await resolveSelectedTags(env, body.tags);
   // 提案挂靠目标:草稿(edit_target_id 非空)→ 原条目,避免合并后重指向(D6)
   const proposalTarget = target.edit_target_id || id;
@@ -416,10 +470,10 @@ async function handleEdit(request, env, user, id) {
     await saveTracks(env, draftId, data.tracks);
     await replacePerfNonAutoTags(env, draftId, selected);
     const songReport = await resolveProposedTags(env, body.proposed_tags, user.id, id, draftId, data.singer);
-    // admin 的建议修改 / 编辑任何已通过条目 → 草稿即刻自动通过。
+    // admin 的建议修改 / 编辑任何已通过条目 → 草稿即刻自动通过(不再要求另行解锁审核密码)。
     // 复用审核 approve 的 applyApprove(逐字段拷回原行、links/非自动标签替换、
     // 自动标签按新 type/year 重派生、rememberCity 城市库写回、删除草稿),与审核合并逐字节等价。
-    if (user.role === 'admin') {
+    if (isAdmin) {
       const { results: dr } = await env.DB.prepare('SELECT * FROM performances WHERE id = ?').bind(draftId).all();
       if (dr[0]) {
         await applyApprove(env, dr[0]);
@@ -438,35 +492,84 @@ async function handleEdit(request, env, user, id) {
 }
 
 async function handleMine(request, env, user, url) {
+  // 读优化(v17): 个人中心统计账本轻接口 GET /api/my-submissions?counts=1
+  // 仅统计 pending / approved / rejected 数量(含参与修订并通过的 performance_credits 场次),
+  // 彻底免去拉取全部演出 + 5 套子表分片扫描(高产用户从 ~35,000 行降至 ~20 行)。
+  if (url.searchParams.get('counts') === '1') {
+    const [ownRes, credRes] = await env.DB.batch([
+      env.DB.prepare(
+        `SELECT status, COUNT(*) AS n
+         FROM performances
+         WHERE user_id = ? AND is_deleted = 0
+         GROUP BY status`
+      ).bind(user.id),
+      env.DB.prepare(
+        `SELECT COUNT(DISTINCT c.performance_id) AS n
+         FROM performance_credits c
+         JOIN performances p ON p.id = c.performance_id
+         WHERE c.user_id = ? AND (p.user_id IS NULL OR p.user_id != ?) AND p.is_deleted = 0 AND p.status = 'approved'`
+      ).bind(user.id, user.id),
+    ]);
+    const counts = { pending: 0, approved: 0, rejected: 0 };
+    for (const r of ownRes.results || []) {
+      if (Object.prototype.hasOwnProperty.call(counts, r.status)) {
+        counts[r.status] = Number(r.n) || 0;
+      }
+    }
+    const extraEdited = Number(credRes.results && credRes.results[0] && credRes.results[0].n) || 0;
+    counts.approved += extraEdited;
+    counts.total = counts.pending + counts.approved + counts.rejected;
+    return json(counts);
+  }
+
   const status = url.searchParams.get('status');
+  const idParam = (url.searchParams.get('id') || '').trim();
   const trash = status === 'trash';
   let sql =
-    `SELECT id, singer, year, date, title, type, venue, city, lat, lng, verified, note,
-            status, edit_target_id, reject_reason, reviewed_at, created_at, deleted_at
-     FROM performances WHERE user_id = ? AND is_deleted = ?`;
-  const args = [user.id, trash ? 1 : 0];
-  if (status && !trash) { sql += ' AND status = ?'; args.push(status); }
+    `SELECT p.id, p.singer, p.year, p.date, p.title, p.type, p.venue, p.city, p.lat, p.lng,
+            p.verified, p.note, p.status, p.edit_target_id, p.reject_reason, p.reviewed_at,
+            p.created_at, p.deleted_at, p.user_id,
+            COALESCE(NULLIF(u.display_name, ''), u.username) AS submitted_by,
+            CASE WHEN p.user_id = ? THEN 0 ELSE 1 END AS is_editor
+     FROM performances p
+     LEFT JOIN users u ON u.id = p.user_id
+     WHERE (
+       (p.user_id = ? AND p.is_deleted = ?)
+       OR
+       (? = 0 AND p.is_deleted = 0 AND p.status = 'approved' AND EXISTS (
+         SELECT 1 FROM performance_credits c WHERE c.performance_id = p.id AND c.user_id = ?
+       ))
+     )`;
+  const args = [user.id, user.id, trash ? 1 : 0, trash ? 1 : 0, user.id];
+  if (idParam) { sql += ' AND p.id = ?'; args.push(idParam); }
+  if (status && !trash) { sql += ' AND p.status = ?'; args.push(status); }
   if (trash) {
     // 回收站只列"原条 + 游离草稿(其原条仍在线)";随原条下架的草稿不单独列出(随原条恢复/清除)
-    sql += ` AND (edit_target_id IS NULL OR NOT EXISTS (
-       SELECT 1 FROM performances o WHERE o.id = performances.edit_target_id AND o.is_deleted = 1))`;
-    sql += ' ORDER BY deleted_at DESC, year DESC, date ASC';
+    sql += ` AND (p.edit_target_id IS NULL OR NOT EXISTS (
+       SELECT 1 FROM performances o WHERE o.id = p.edit_target_id AND o.is_deleted = 1))`;
+    sql += ' ORDER BY p.deleted_at DESC, p.year DESC, p.date ASC';
   } else {
-    sql += ' ORDER BY year DESC, date ASC';
+    sql += ' ORDER BY p.year DESC, p.date ASC';
   }
 
   const { results } = await env.DB.prepare(sql).bind(...args).all();
   const perfs = results.map((p) => ({
-    ...p,
+    ...normalizeGeoOut(p),
     verified: !!p.verified,
     links: [],
     tags: [],
     tracks: [],
+    submitted_by: p.submitted_by || null,
     is_draft: !!p.edit_target_id,
+    is_editor: !!p.is_editor,
   }));
-  await attachLinks(env, perfs);
-  await attachTags(env, perfs);
-  await attachTracks(env, perfs);
+  await Promise.all([
+    attachLinks(env, perfs),
+    attachTags(env, perfs),
+    attachTracks(env, perfs, { deferCanonical: true }),
+    attachCredits(env, perfs, { hasAuthor: true }),
+  ]);
+  canonicalizeTracksFromTags(perfs);
 
   // 歌曲信息:已收录(attached,歌曲类)+ 待收录(pending 提案,挂在本行或草稿原条目)
   const probeIds = [...new Set(perfs.map((p) => p.id).concat(perfs.filter((p) => p.edit_target_id).map((p) => p.edit_target_id)))];
@@ -506,29 +609,40 @@ async function handleDelete(request, env, user, id) {
   return json({ ok: true });
 }
 
-/** 作者从回收站恢复自己的一条(原条级联其草稿)。仅本人 + 已在回收站。 */
+/** 作者从回收站恢复自己的一条(原条级联其草稿)。仅本人 + 已在回收站(管理员删除的条目禁止非管理员恢复)。 */
 async function handleRestoreOwn(request, env, user, id) {
   await checkRateLimit(env, 'subrst:' + user.id, 'submit_restore', 300, 10);
-  const t = await trashOwnRow(env, user.id, id);
+  const t = await trashOwnRow(request, env, user, id);
   await restorePerf(env, t.id);
   return json({ ok: true });
 }
 
-/** 作者从回收站彻底删除自己的一条(连同关联草稿/pending 提案)。仅本人 + 已在回收站。 */
+/** 作者从回收站彻底删除自己的一条(连同关联草稿/pending 提案)。仅本人 + 已在回收站(管理员删除的条目禁止非管理员彻底删除)。 */
 async function handlePurgeOwn(request, env, user, id) {
   await checkRateLimit(env, 'subpurge:' + user.id, 'submit_purge', 300, 10);
-  const t = await trashOwnRow(env, user.id, id);
+  const t = await trashOwnRow(request, env, user, id);
   await purgePerf(env, t.id);
   return json({ ok: true });
 }
 
-/** 校验一条待操作的回收站条目属本人且确在回收站 */
-async function trashOwnRow(env, userId, id) {
+/** 校验一条待操作的回收站条目属本人、确在回收站，且非管理员删除（除非当前用户已通过管理员审核解锁） */
+async function trashOwnRow(request, env, user, id) {
   const { results } = await env.DB.prepare(
-    'SELECT id, user_id, is_deleted FROM performances WHERE id = ?').bind(id).all();
+    'SELECT id, user_id, edit_target_id, is_deleted FROM performances WHERE id = ?').bind(id).all();
   const t = results[0];
   if (!t) throw new HttpError(404, '条目不存在');
   if (Number(t.is_deleted) !== 1) throw new HttpError(400, '条目不在回收站');
-  if (t.user_id !== userId) throw new HttpError(403, '只能操作自己的条目');
+  if (t.user_id !== user.id) throw new HttpError(403, '只能操作自己的条目');
+  const checkIds = t.edit_target_id ? [t.id, t.edit_target_id] : [t.id];
+  const { results: auditRows } = await env.DB.prepare(
+    `SELECT action FROM audit_log
+     WHERE detail IN (${checkIds.map(() => '?').join(',')})
+       AND action IN ('admin_delete_perf', 'admin_restore_perf')
+     ORDER BY id DESC LIMIT 1`
+  ).bind(...checkIds).all();
+  if (auditRows[0] && auditRows[0].action === 'admin_delete_perf') {
+    const adminAuthed = user.role === 'admin' && (await isAdminAuthed(request, env, user.id));
+    if (!adminAuthed) throw new HttpError(403, '该条目已由管理员删除，无法自行恢复或彻底删除');
+  }
   return t;
 }

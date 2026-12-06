@@ -13,6 +13,18 @@
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
+  function safeHttpUrl(url) {
+    if (window.Auth && window.Auth.safeHttpUrl) return window.Auth.safeHttpUrl(url);
+    var s = String(url == null ? '' : url).trim();
+    if (!s) return '';
+    try {
+      var u = new URL(s);
+      return (u.protocol === 'https:' || u.protocol === 'http:') ? u.href : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
   // reaction 六项(Discord 风盖章;无严格语义,见任务 09-08 决策 D1)。
   // display = 自托管 Twemoji(Discord 同款图,CC-BY 4.0;文件见 public/images/twemoji/,后端白名单见 src/reactions.js)。
   // /images/* 走 _headers immutable 缓存头;同 URL 换图需改文件名或手动刷新。
@@ -56,16 +68,17 @@
   }
   // 图标一律内联 SVG(R12:不用 emoji / Unicode 字符充当图标)
   var PLAY_ICO = '<svg class="ph-play" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 5v14l11-7z"/></svg>';
-  var CHECK_ICO = '<svg class="ico-check" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 6L9 17l-5-5"/></svg>';
 
   /** 封面项 HTML(16/9 缩略图 + 小字 label/平台徽;图即链接)。灰占位在 CSS 由 .is-broken 控制显隐。
    *  所有封面同尺寸(2026-09-11):原 S4d 的 .perf-cover--full 让 is_full 封面占更大格,但当时
    *  7 场「整场」演出各自只有这一条链接 —— 同一条弹窗里凑不出「一大多小」,放大只造成跨演出
    *  的尺寸不一致(380×244 vs 160×120,面积 4~4.8 倍),用户报「有些封面明显比其他大」。 */
   function coverHtml(url, label, plat, coverUrl) {
-    return '<a class="perf-cover" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' +
+    var safeUrl = safeHttpUrl(url);
+    var safeCov = safeHttpUrl(coverUrl);
+    return '<a class="perf-cover" href="' + esc(safeUrl) + '" target="_blank" rel="noopener noreferrer">' +
       '<span class="perf-cover__thumb">' +
-      '<img class="perf-cover__img" src="' + esc(coverUrl) + '" alt="' + esc(label || '') + '" loading="lazy" referrerpolicy="no-referrer">' +
+      '<img class="perf-cover__img" src="' + esc(safeCov) + '" alt="' + esc(label || '') + '" loading="lazy" referrerpolicy="no-referrer">' +
       '<span class="perf-cover__ph">' + PLAY_ICO + '<span class="ph-txt">' + (plat || '无法加载') + '</span></span>' +
       '</span>' +
       '<span class="perf-cover__meta">' +
@@ -91,9 +104,10 @@
         fetch('/api/video-meta?url=' + encodeURIComponent(url))
           .then(function (r) { return r.ok ? r.json() : null; })
           .then(function (data) {
-            if (data && data.ok && data.meta && data.meta.cover_url) {
-              _coverCache[url] = data.meta.cover_url; // 本会话缓存,弹窗重开直接出封面
-              a.outerHTML = coverHtml(url, a.getAttribute('data-label') || '', platName(url), data.meta.cover_url);
+            var safeCov = (data && data.ok && data.meta && data.meta.cover_url) ? safeHttpUrl(data.meta.cover_url) : '';
+            if (safeCov) {
+              _coverCache[url] = safeCov; // 本会话缓存,弹窗重开直接出封面
+              a.outerHTML = coverHtml(url, a.getAttribute('data-label') || '', platName(url), safeCov);
             } else {
               _noFill[url] = true; // ok:false(上游/无封面)/429 → 本会话不再试
             }
@@ -123,7 +137,12 @@
         '<span class="tm">' + esc(tm) + '</span><span>' + esc(t.name) + '</span>';
       html += '<li>';
       if (t.seconds != null) {
-        html += '<a class="perf-track" href="' + esc(window.TrackTime.jumpUrl(baseUrl, t.seconds, tp)) + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
+        var jUrl = safeHttpUrl(window.TrackTime.jumpUrl(baseUrl, t.seconds, tp));
+        if (jUrl) {
+          html += '<a class="perf-track" href="' + esc(jUrl) + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
+        } else {
+          html += '<span class="perf-track none">' + label + '</span>';
+        }
       } else {
         html += '<span class="perf-track none">' + label + '</span>';
       }
@@ -139,105 +158,184 @@
   function buildPerf(p) {
     var tags = p.tags || [];
     var typeTag = null;
-    var otherTags = [];
+    var songTags = [];
+    var metaTags = [];
     tags.forEach(function (t) {
       if (t.category_name === '类型') typeTag = t;
       else if (t.category_name === '年份') { /* 年份是结构化字段的影子,不再作为标签出现 */ }
-      else otherTags.push(t);
+      else if (t.category_name === '歌曲') songTags.push(t);
+      else metaTags.push(t);
     });
-    var hasSong = tags.some(function (t) { return t.category_name === '歌曲'; });
+    var hasSong = songTags.length > 0 || !!(p.tracks && p.tracks.length > 0);
     var typeLabel = typeTag ? typeTag.name : (p.type || '演出');
-    // 本人提交的演出 → 动作直接叫「修改」(仍走 ?draft= 草稿合并流,与我的提交一致)
-    var actLabel = p.mine ? '修改' : '建议修改 / 补充';
 
-    var html = '<article class="perf" data-perf-id="' + esc(p.id) + '">';
     // 头部:形式徽标 + 大号日期(Archivo tabular,视觉锚点)+ 收藏星标(右端)
-    html += '<div class="perf-top">';
-    html += '<span class="badge type" data-type="' + esc(typeLabel) + '">' + esc(typeLabel) + '</span>';
-    html += '<time class="perf-date">' + esc(p.date || (p.year || '')) + '</time>';
+    var topHtml = '<div class="perf-top">';
+    topHtml += '<span class="badge type" data-type="' + esc(typeLabel) + '">' + esc(typeLabel) + '</span>';
+    topHtml += '<time class="perf-date">' + esc(p.date || (p.year ? String(p.year) : '年份待考')) + '</time>';
     // 收藏星标(仅 p.id 卡;登录用户可收藏,游客点按 → 登录引导)。星态 = 会话 _fav 真源;未预热(首次 open 前)
     // 才用数据 p.favorited 兜底。只插 .perf-top 右端(margin-left:auto),保持 .perf-top 末位为 .perf-fav 的契约(D4)。
     if (p.id) {
-      html += '<button type="button" class="perf-share" data-perf-id="' + esc(p.id) + '"' +
+      topHtml += '<button type="button" class="perf-share" data-perf-id="' + esc(p.id) + '"' +
         ' title="复制演出链接" aria-label="复制演出链接">' +
         (root.Icons ? root.Icons.get('share') : '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 17v-1a5 5 0 0 1 5-5h8"/><polyline points="13 7 17 11 13 15"/></svg>') +
         '</button>';
       var favOn = _favReady ? _fav.has(p.id) : (_fav.has(p.id) || !!p.favorited);
-      html += '<button type="button" class="perf-fav' + (favOn ? ' on' : '') + '" data-perf-id="' + esc(p.id) + '"' +
+      topHtml += '<button type="button" class="perf-fav' + (favOn ? ' on' : '') + '" data-perf-id="' + esc(p.id) + '"' +
         ' aria-pressed="' + (favOn ? 'true' : 'false') + '" title="收藏">' +
         '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 2l2.9 6.6 7.1.6-5.4 4.7 1.6 7-6.2-3.6-6.2 3.6 1.6-7L2 9.2l7.1-.6z"/></svg>' +
         '</button>';
     }
-    html += '</div>';
+    topHtml += '</div>';
+
     // 标题独占一行;场馆降为标题下方一行次要信息(修 P2:原 title+place 同行时 .perf-place 的
     // nowrap/flex-shrink:0 会在 375px 把长标题压成一字一行)
-    html += '<div class="perf-head">' +
+    var headHtml = '<div class="perf-head">' +
       '<h3 class="perf-title">' + esc(p.title) + '</h3>' +
       (p.venue ? '<p class="perf-place">' + esc(p.venue) + '</p>' : '') +
       '</div>';
-    if (otherTags.length) {
-      html += '<div class="perf-tags">' + otherTags.map(function (t) {
+
+    var metaTagsHtml = '';
+    if (metaTags.length) {
+      metaTagsHtml = '<div class="perf-tags perf-tags--meta">' + metaTags.map(function (t) {
         return '<span class="tag-chip static">' + esc(t.name) + '</span>';
       }).join('') + '</div>';
     }
-    if (p.note) html += '<p class="perf-note">' + esc(p.note) + '</p>';
-    if (p.verified) html += '<p class="perf-verified">' + CHECK_ICO + '已核实</p>';
-    // 主体 1:视频(有封面 → 封面网格,整场/主视频占更大格;无封面 → 一行文字链)
-    // setlist 收集到独立区,不再嵌在 .perf-links 内的 <details> 里
+
+    // 当已有整场逐曲时间轴(setlist)时,消除重复展示歌曲静态标签(温哥华场次同曲出现两遍问题);
+    // 仅在无整场 setlist 时,渲染全宽通栏歌曲标签,避免塞在右侧窄栏堆出 8~9 行造成左侧视频下方大面积空白。
+    var willHaveSetlist = !!(p.links && p.links.some(function (l) { return l.is_full; }) && p.tracks && p.tracks.length && window.TrackTime);
+    var songTagsHtml = '';
+    if (!willHaveSetlist && songTags.length) {
+      songTagsHtml = '<div class="perf-tags perf-tags--songs">' + songTags.map(function (t) {
+        return '<span class="tag-chip static">' + esc(t.name) + '</span>';
+      }).join('') + '</div>';
+    }
+
+    var noteHtml = p.note ? '<p class="perf-note">' + esc(p.note) + '</p>' : '';
+    var reactionsHtml = p.id ? '<div class="perf-reactions" data-perf-id="' + esc(p.id) + '"></div>' : '';
+
     var setlistHtml = '';
-    // 修复 4:setlist 是「演出自身的属性」(p.tracks 挂在演出上,不在链接上),只渲染一次。
-    // 只有当一场存在多个 is_full 链接时才有区别:否则会渲出两块逐字重复的「曲目 · N 首」。
-    // 归给第一个 is_full —— 逐曲跳转 base 取第一个整场链接的 url,与修复前单整场场次逐字一致。
     var setlistDone = false;
-    html += '<div class="perf-links">';
-    if (p.links && p.links.length) {
-      p.links.forEach(function (link) {
-        // v10:有 meta 封面(数据 cover_url 或本会话懒填缓存)→ 封面即链接(替代纯文字);
-        // 无封面/placeholder → 维持文字 .link(点击仍跳原视频)
-        var cov = (!link.placeholder && (link.cover_url || _coverCache[link.url])) || '';
-        var isFull = !!link.is_full;
-        if (cov) {
-          html += coverHtml(link.url, link.label, platName(link.url), cov);
-        } else {
-          html += '<a class="link" href="' + esc(link.url) + '" target="_blank" rel="noopener noreferrer"';
-          if (!link.placeholder && canLazyFill(link.url) && !_noFill[link.url] && !_coverCache[link.url]) {
-            // 无 meta 但白名单 → 留给懒填渐进回填(有 data-meta-url 才会被 lazyFillCovers 收集)
-            html += ' data-meta-url="' + esc(link.url) + '" data-label="' + esc(link.label || '') + '"';
-          }
-          html += '>' + esc(link.label) + ' ↗</a>';
+
+    // 单视频海报流优化(Option A):仅有 1 条非占位视频链接时,采用媒体对象流排版,
+    // 左栏 16:9 封面,右栏排布形式/日期/标题/场馆/标签/反应条,消除右侧 ~75% 留白。
+    var isSingleVideo = (p.links && p.links.length === 1 && !p.links[0].placeholder);
+    var isTwoVideos = (p.links && p.links.length === 2 && !p.links[0].placeholder && !p.links[1].placeholder);
+    var isManySongs = (songTags.length > 4);
+
+    var cardClasses = 'perf';
+    if (isSingleVideo) cardClasses += ' perf--single-video';
+    if (isManySongs) cardClasses += ' perf--many-songs';
+
+    var html = '<article class="' + cardClasses + '" data-perf-id="' + esc(p.id) + '">';
+
+    if (isSingleVideo) {
+      var link = p.links[0];
+      var safeLinkUrl = safeHttpUrl(link.url);
+      var cov = (!link.placeholder && safeHttpUrl(link.cover_url || _coverCache[link.url])) || '';
+      var mediaHtml = '';
+      if (cov) {
+        mediaHtml = coverHtml(safeLinkUrl, link.label, platName(link.url), cov);
+      } else {
+        mediaHtml = '<a class="link" href="' + esc(safeLinkUrl) + '" target="_blank" rel="noopener noreferrer"';
+        if (!link.placeholder && safeLinkUrl && canLazyFill(safeLinkUrl) && !_noFill[safeLinkUrl] && !_coverCache[safeLinkUrl]) {
+          mediaHtml += ' data-meta-url="' + esc(safeLinkUrl) + '" data-label="' + esc(link.label || '') + '"';
         }
-        // 整场视频链接 + 逐曲时间轴 → setlist 独立区(2026-09-07 契约沿用;2026-09-10 S4d 由
-        // <details> 提出为默认展开的 section)。多 P → 每行 P 徽 + ?p=&t=;单 P → 仅 ?t=(逐字节同 v10)。
-        // 仅第一个 is_full 承载 setlist(修复 4):后续整场链接只渲封面/文字链,不重复曲目区。
-        if (isFull && !setlistDone && p.tracks && p.tracks.length && window.TrackTime) {
-          setlistHtml += buildSetlist(link.url, p.tracks);
-          setlistDone = true;
-        }
-      });
+        mediaHtml += '>' + esc(link.label) + ' ↗</a>';
+      }
+      if (link.is_full && !setlistDone && p.tracks && p.tracks.length && window.TrackTime) {
+        setlistHtml += buildSetlist(safeLinkUrl, p.tracks);
+        setlistDone = true;
+      }
+
+      html += topHtml;
+      html += '<div class="perf-main">';
+      html += '<div class="perf-media">' + mediaHtml + '</div>';
+      html += '<div class="perf-info">';
+      html += headHtml;
+      html += metaTagsHtml;
+      html += songTagsHtml;
+      html += noteHtml;
+      html += reactionsHtml;
+      html += '</div>'; // .perf-info
+      html += '</div>'; // .perf-main
+      html += setlistHtml;
     } else {
-      html += '<span class="link none">暂无链接</span>';
+      var useSplitBody = (isTwoVideos && !willHaveSetlist && songTags.length > 0);
+      html += topHtml;
+      html += headHtml;
+      html += metaTagsHtml;
+      html += noteHtml;
+
+      if (useSplitBody) {
+        html += '<div class="perf-body perf-body--split">';
+      }
+
+      html += '<div class="perf-links">';
+      if (p.links && p.links.length) {
+        p.links.forEach(function (l) {
+          var safeLUrl = safeHttpUrl(l.url);
+          var cov = (!l.placeholder && safeHttpUrl(l.cover_url || _coverCache[l.url])) || '';
+          var isFull = !!l.is_full;
+          if (cov) {
+            html += coverHtml(safeLUrl, l.label, platName(l.url), cov);
+          } else {
+            html += '<a class="link" href="' + esc(safeLUrl) + '" target="_blank" rel="noopener noreferrer"';
+            if (!l.placeholder && safeLUrl && canLazyFill(safeLUrl) && !_noFill[safeLUrl] && !_coverCache[safeLUrl]) {
+              html += ' data-meta-url="' + esc(safeLUrl) + '" data-label="' + esc(l.label || '') + '"';
+            }
+            html += '>' + esc(l.label) + ' ↗</a>';
+          }
+          if (isFull && !setlistDone && p.tracks && p.tracks.length && window.TrackTime) {
+            setlistHtml += buildSetlist(safeLUrl, p.tracks);
+            setlistDone = true;
+          }
+        });
+      } else {
+        html += '<span class="link none">暂无链接</span>';
+      }
+      html += '</div>'; // .perf-links
+
+      html += songTagsHtml;
+
+      if (useSplitBody) {
+        html += '</div>'; // .perf-body--split
+      }
+
+      html += setlistHtml;
+      html += reactionsHtml;
     }
-    html += '</div>';
-    html += setlistHtml;
-    // 主体 2:reactions + 署名 —— 收在一条细分隔线下,视觉弱化
-    if (p.id) {
-      // reaction 行:计数/自己高亮由 open() 拉取 /api/reactions 后填充(占位保持常驻点击入口)
-      html += '<div class="perf-reactions" data-perf-id="' + esc(p.id) + '"></div>';
-    }
+
     // 无歌曲提示(reaction 之下、底部动作行之上)
     if (!hasSong) {
       html += '<p class="perf-songs-empty">本条尚未收录歌曲 —— 欢迎补上曲目。</p>';
     }
+
     if (p.id) {
-      // 底部动作行:建议修改/补充(左)+ 贡献署名(同行右侧)。署名「由 A 提交 · 修订 B、C」累计口径(09-08 决策 D3);editors 来自后端已排除作者
-      var draftHref = '/submit?draft=' + encodeURIComponent(p.id);
-      if (singer) draftHref += '&singer=' + encodeURIComponent(singer);
+      var cmIco = window.Icons ? Icons.get('comment', 'perf-comments-toggle__ico') : '';
+      html += '<div class="perf-comments-wrap" data-perf-id="' + esc(p.id) + '">' +
+        '<button type="button" class="perf-comments-toggle" aria-expanded="false">' +
+          cmIco +
+          '<span class="perf-comments-toggle__label">评论</span>' +
+          '<span class="perf-comments-toggle__count">0</span>' +
+        '</button>' +
+        '<div class="perf-comments-panel" hidden></div>' +
+      '</div>';
+
+      // 底部动作行:报错与反馈(?)按钮(左)+ 贡献署名(同行右侧)。明确区分首发提交者与参与修订者(11-12)
       var creditBits = [];
-      if (p.submitted_by) creditBits.push('由 ' + esc(p.submitted_by) + ' 提交');
+      if (p.submitted_by) {
+        creditBits.push('<span class="perf-credit__submitter" title="首位提交创建者">首发 @' + esc(p.submitted_by) + '</span>');
+      }
       var editors = (p.editors || []).filter(function (n) { return n && n !== p.submitted_by; });
-      if (editors.length) creditBits.push('修订 ' + editors.map(esc).join('、'));
+      if (editors.length) {
+        creditBits.push('<span class="perf-credit__editors" title="参与修改并通过">🛠️ 参与修订: ' + editors.map(function (n) { return '@' + esc(n); }).join('、') + '</span>');
+      }
       html += '<div class="perf-foot">';
-      html += '<div class="perf-edit"><a href="' + draftHref + '">' + esc(actLabel) + '</a></div>';
+      html += '<button type="button" class="perf-help-btn" data-perf-id="' + esc(p.id) + '" title="补充修改 / 报错反馈" aria-label="补充修改 / 报错反馈">' +
+        '<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>' +
+        '</button>';
       if (creditBits.length) html += '<div class="perf-credit">' + creditBits.join(' · ') + '</div>';
       html += '</div>';
     }
@@ -258,10 +356,14 @@
     }).join('');
   }
 
-  /** 反应计数缓存/预取:歌手数据加载完即整批预取(见 prefetchReactions),弹窗打开直接读缓存同步出按钮。 */
-  var _rxCache = {};    // id → {counts, mine}(已取到)
-  var _rxFetching = {}; // id → true(请求在途,防重发)
-  var _rxChunk = 50;    // 与后端 GET ids 上限一致
+  /** 反应计数缓存(读优化 v17):
+   *  - 公开计数(counts)优先由 /api/performances 的 reaction_counts 同步灌入(seedReactionCounts,0 额外请求);
+   *  - 弹窗打开时同步同帧渲染准确数字;登录用户仅按当前城市演出发 1 次 ?mine_only=1 补个人高亮态;
+   *  - 游客 0 次 /api/reactions 请求。 */
+  var _rxCache = {};        // id → { counts, mine, _mineLoaded }
+  var _rxFetching = {};     // id → true(请求在途,防重发)
+  var _rxMineFetching = {}; // id → true(mine_only 在途)
+  var _rxChunk = 50;        // 与后端 GET ids 上限一致
 
   /** 用缓存(缺则空态)重绘当前弹窗内所有反应条 —— 同步执行,与弹窗其它 UI 同帧出现 */
   function paintReactionBars() {
@@ -272,7 +374,23 @@
     }
   }
 
-  /** 拉缺失 id 的计数(≤50/批),回填缓存后重绘;在途 id 跳过,避免重复请求 */
+  /** 从 /api/performances 下发的 reaction_counts 同步灌入缓存(0 网络请求) */
+  function seedReactionCounts(perfs) {
+    if (!Array.isArray(perfs)) return;
+    for (var i = 0; i < perfs.length; i++) {
+      var p = perfs[i];
+      if (!p || !p.id || !p.reaction_counts) continue;
+      var prev = _rxCache[p.id];
+      _rxCache[p.id] = {
+        counts: Object.assign({}, p.reaction_counts),
+        mine: prev ? (prev.mine || []) : [],
+        _mineLoaded: prev ? !!prev._mineLoaded : false,
+      };
+    }
+    paintReactionBars();
+  }
+
+  /** 兜底拉缺失 counts 的 id(仅当接口未内嵌 reaction_counts 时触发) */
   function ensureCounts(ids) {
     var need = ids.filter(function (id) { return id && !_rxCache[id] && !_rxFetching[id]; });
     for (var i = 0; i < need.length; i += _rxChunk) {
@@ -282,7 +400,10 @@
           .then(function (r) { return r.ok ? r.json() : null; })
           .then(function (data) {
             if (data && data.reactions) {
-              Object.keys(data.reactions).forEach(function (id) { _rxCache[id] = data.reactions[id]; });
+              Object.keys(data.reactions).forEach(function (id) {
+                var st = data.reactions[id];
+                _rxCache[id] = { counts: st.counts || {}, mine: st.mine || [], _mineLoaded: true };
+              });
               paintReactionBars();
             }
           })
@@ -292,9 +413,568 @@
     }
   }
 
-  /** 提前加载:歌手数据加载完整批预取该歌手全部演出的反应计数(一次请求,弹窗打开即用缓存) */
-  function prefetchReactions(ids) {
-    ensureCounts((ids || []).filter(Boolean));
+  /** 登录用户打开某城市弹窗时,按该城演出发 1 次 mine_only=1 轻请求回填个人高亮态 */
+  function ensureMineReactions(ids) {
+    var user = window.Auth && ((Auth.currentUser && Auth.currentUser()) || (Auth.cachedUser && Auth.cachedUser()));
+    if (!user) return;
+    var need = ids.filter(function (id) {
+      if (!id || _rxMineFetching[id] || _rxFetching[id]) return false;
+      return !(_rxCache[id] && _rxCache[id]._mineLoaded);
+    });
+    for (var i = 0; i < need.length; i += _rxChunk) {
+      (function (chunk) {
+        chunk.forEach(function (id) { _rxMineFetching[id] = true; });
+        fetch('/api/reactions?ids=' + encodeURIComponent(chunk.join(',')) + '&mine_only=1')
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (data) {
+            if (data && data.reactions) {
+              Object.keys(data.reactions).forEach(function (id) {
+                var prev = _rxCache[id] || { counts: {}, mine: [] };
+                prev.mine = (data.reactions[id] && data.reactions[id].mine) || [];
+                prev._mineLoaded = true;
+                _rxCache[id] = prev;
+              });
+              paintReactionBars();
+            }
+          })
+          .catch(function () {})
+          .then(function () { chunk.forEach(function (id) { delete _rxMineFetching[id]; }); });
+      })(need.slice(i, i + _rxChunk));
+    }
+  }
+
+  /** 兼容旧调用签名:传演出数组直接走零请求 seedReactionCounts;传纯 id 数组走兜底 ensureCounts */
+  function prefetchReactions(list) {
+    if (!Array.isArray(list) || !list.length) return;
+    if (typeof list[0] === 'object' && list[0] !== null) {
+      seedReactionCounts(list);
+    } else {
+      ensureCounts(list.filter(Boolean));
+    }
+  }
+
+  /** 评论数与列表缓存/预取(方案 A 增强):
+   *  - 计数优先直接从 /api/performances 的 comment_count 灌入(零额外请求);
+   *  - 弹窗打开时对当前城市内有评论的演出后台预取首屏评论,悬停/按下入口时也会提前触发;
+   *  - 0 条评论直接秒开空态,不发请求。 */
+  var _cmCache = {};
+  var _cmFetching = {};
+  var _cmListCache = {};    // perfId -> { total, items }
+  var _cmListInflight = {}; // perfId -> Promise
+  var _cmPageSize = 20;
+
+  function paintCommentToggles() {
+    var wraps = document.querySelectorAll('#modal-body .perf-comments-wrap');
+    for (var i = 0; i < wraps.length; i++) {
+      var id = wraps[i].getAttribute('data-perf-id');
+      var cntEl = wraps[i].querySelector('.perf-comments-toggle__count');
+      if (cntEl && id) cntEl.textContent = String(_cmCache[id] || 0);
+    }
+  }
+
+  function ensureCommentCounts(ids) {
+    var need = ids.filter(function (id) { return id && _cmCache[id] === undefined && !_cmFetching[id]; });
+    for (var i = 0; i < need.length; i += _rxChunk) {
+      (function (chunk) {
+        chunk.forEach(function (id) { _cmFetching[id] = true; });
+        fetch('/api/comments/counts?ids=' + encodeURIComponent(chunk.join(',')))
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (data) {
+            if (data && data.counts) {
+              Object.keys(data.counts).forEach(function (id) { _cmCache[id] = Number(data.counts[id]) || 0; });
+              paintCommentToggles();
+            }
+          })
+          .catch(function () {})
+          .then(function () { chunk.forEach(function (id) { delete _cmFetching[id]; }); });
+      })(need.slice(i, i + _rxChunk));
+    }
+  }
+
+  function prefetchCommentCounts(itemsOrIds) {
+    var missing = [];
+    (itemsOrIds || []).forEach(function (it) {
+      if (!it) return;
+      if (typeof it === 'string') {
+        missing.push(it);
+      } else if (it.id) {
+        if (typeof it.comment_count === 'number') {
+          _cmCache[it.id] = it.comment_count;
+        } else {
+          missing.push(it.id);
+        }
+      }
+    });
+    if (missing.length) ensureCommentCounts(missing);
+  }
+
+  function fetchCommentsPage(perfId, offset) {
+    if (offset === 0 && _cmListCache[perfId]) {
+      return Promise.resolve({ ok: true, data: { total: _cmListCache[perfId].total, comments: _cmListCache[perfId].items.slice() } });
+    }
+    if (offset === 0 && _cmListInflight[perfId]) {
+      return _cmListInflight[perfId];
+    }
+    var p = fetch('/api/comments?performance_id=' + encodeURIComponent(perfId) + '&limit=' + _cmPageSize + '&offset=' + offset)
+      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
+      .then(function (res) {
+        if (offset === 0) delete _cmListInflight[perfId];
+        if (res.ok && offset === 0) {
+          var total = Number(res.data && res.data.total) || 0;
+          var totalAll = Number(res.data && res.data.total_all != null ? res.data.total_all : total) || 0;
+          var items = (res.data && res.data.comments) || [];
+          _cmCache[perfId] = totalAll;
+          _cmListCache[perfId] = { total: total, total_all: totalAll, items: items.slice() };
+          paintCommentToggles();
+        }
+        return res;
+      })
+      .catch(function (err) {
+        if (offset === 0) delete _cmListInflight[perfId];
+        throw err;
+      });
+    if (offset === 0) _cmListInflight[perfId] = p;
+    return p;
+  }
+
+  function prefetchCommentList(perfId) {
+    if (!perfId || _cmListCache[perfId] || _cmListInflight[perfId] || _cmCache[perfId] === 0) return;
+    fetchCommentsPage(perfId, 0).catch(function () {});
+  }
+
+  function fmtCommentTime(t) {
+    return window.Auth && Auth.fmtUtcLocal ? Auth.fmtUtcLocal(t) : String(t || '').slice(0, 16);
+  }
+
+  function commentSingleHtml(c, isReply) {
+    var av = window.Auth && Auth.avatarSrc ? Auth.avatarSrc(c.avatar_url, c.username) : '';
+    var avHtml = av
+      ? '<img class="perf-comment__avatar" src="' + esc(av) + '" alt="" width="24" height="24" loading="lazy">'
+      : '<span class="perf-comment__avatar perf-comment__avatar--ph">' + esc((c.username || '?').slice(0, 1).toUpperCase()) + '</span>';
+    var replyBtn = '<button type="button" class="perf-comment-reply-btn" data-comment-id="' + esc(c.id) + '" data-reply-name="' + esc(c.username) + '">回复</button>';
+    var moreIco = window.Icons ? Icons.get('more') : '⋯';
+    var delMenuItem = c.can_delete
+      ? '<button type="button" class="perf-comment-menu__item perf-comment-menu__item--danger" data-cm-act="delete" data-comment-id="' + esc(c.id) + '">删除</button>'
+      : '';
+    var moreWrap =
+      '<div class="perf-comment-more-wrap">' +
+        '<button type="button" class="ghost-icon-btn perf-comment-more-btn" aria-expanded="false" aria-label="更多操作" title="更多操作">' + moreIco + '</button>' +
+        '<div class="perf-comment-menu" role="menu" hidden>' +
+          '<button type="button" class="perf-comment-menu__item" data-cm-act="copy" data-comment-id="' + esc(c.id) + '">复制内容</button>' +
+          '<button type="button" class="perf-comment-menu__item" data-cm-act="report" data-comment-id="' + esc(c.id) + '">举报</button>' +
+          delMenuItem +
+        '</div>' +
+      '</div>';
+    var replyPrefix = (isReply && c.reply_to_name)
+      ? '<span class="perf-comment__reply-to">回复 @' + esc(c.reply_to_name) + '：</span>'
+      : '';
+    return '<div class="perf-comment-item' + (isReply ? ' perf-comment-item--reply' : '') + '" data-comment-id="' + esc(c.id) + '">' +
+      avHtml +
+      '<div class="perf-comment__body">' +
+        '<div class="perf-comment__meta">' +
+          '<span class="perf-comment__author">' + esc(c.username) + '</span>' +
+          '<span class="perf-comment__time">' + esc(fmtCommentTime(c.created_at)) + '</span>' +
+          replyBtn +
+          moreWrap +
+        '</div>' +
+        '<div class="perf-comment__text">' + replyPrefix + esc(c.content) + '</div>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function commentItemHtml(c, replyTo) {
+    var replies = c.replies || [];
+    var repliesHtml = replies.length
+      ? '<div class="perf-comment-replies">' + replies.map(function (r) { return commentSingleHtml(r, true); }).join('') + '</div>'
+      : '';
+    var showReplyBox = replyTo && Number(replyTo.rootId) === Number(c.id);
+    var replyBoxHtml = showReplyBox
+      ? '<div class="perf-comment-reply-box">' +
+          '<div class="perf-comment-reply-box__head">' +
+            '<span>回复 @' + esc(replyTo.username) + '</span>' +
+            '<button type="button" class="perf-comment-reply-cancel">取消</button>' +
+          '</div>' +
+          '<textarea class="input perf-comment-reply-input" rows="2" maxlength="500" placeholder="写下你的回复…（最多 500 字）"></textarea>' +
+          '<div class="perf-comment-composer__foot">' +
+            '<span class="perf-comment-reply-err" hidden></span>' +
+            '<button type="button" class="btn btn--sm perf-comment-reply-submit">发送回复</button>' +
+          '</div>' +
+        '</div>'
+      : '';
+    return '<div class="perf-comment-thread" data-root-id="' + esc(c.id) + '">' +
+      commentSingleHtml(c, false) +
+      repliesHtml +
+      replyBoxHtml +
+    '</div>';
+  }
+
+  function renderCommentsPanel(wrap, state) {
+    var panel = wrap.querySelector('.perf-comments-panel');
+    if (!panel) return;
+    var user = window.Auth && ((Auth.currentUser && Auth.currentUser()) || (Auth.cachedUser && Auth.cachedUser()));
+    var composerHtml = user
+      ? '<div class="perf-comment-composer">' +
+          '<textarea class="input perf-comment-input" rows="2" maxlength="500" placeholder="写下你对这场演出的回忆或现场感受…（最多 500 字）"></textarea>' +
+          '<div class="perf-comment-composer__foot">' +
+            '<span class="perf-comment-err" hidden></span>' +
+            '<button type="button" class="btn btn--sm perf-comment-submit">发表评论</button>' +
+          '</div>' +
+        '</div>'
+      : '<p class="perf-comment-login-tip">登录后可发表评论或回复 · <a href="/profile">去登录</a></p>';
+
+    var listHtml = '';
+    if (state.loading && !state.items.length) {
+      listHtml = '<p class="perf-comment-empty">加载中…</p>';
+    } else if (state.error) {
+      listHtml = '<p class="perf-comment-empty perf-comment-empty--err">' + esc(state.error) + '</p>';
+    } else if (!state.items.length) {
+      listHtml = '<p class="perf-comment-empty">暂无评论，来写下第一条现场回忆吧。</p>';
+    } else {
+      listHtml = '<div class="perf-comment-list">' + state.items.map(function (c) { return commentItemHtml(c, state.replyTo); }).join('') + '</div>';
+      if (state.items.length < state.total) {
+        listHtml += '<button type="button" class="btn btn--ghost btn--sm perf-comment-more"' + (state.loading ? ' disabled' : '') + '>' +
+          (state.loading ? '加载中…' : '加载更多（剩余 ' + (state.total - state.items.length) + ' 条）') +
+        '</button>';
+      }
+    }
+    panel.innerHTML = composerHtml + listHtml;
+  }
+
+  function loadComments(wrap, reset) {
+    var perfId = wrap.getAttribute('data-perf-id');
+    if (!perfId) return;
+    var state = wrap._cmState || { items: [], total: _cmCache[perfId] || 0, loading: false, error: '' };
+    if (state.loading) return;
+    if (reset) {
+      if (_cmListCache[perfId]) {
+        state.items = _cmListCache[perfId].items.slice();
+        state.total = _cmListCache[perfId].total;
+        state.loading = false;
+        state.error = '';
+        wrap._cmState = state;
+        renderCommentsPanel(wrap, state);
+        return;
+      }
+      if (_cmCache[perfId] === 0) {
+        state.items = [];
+        state.total = 0;
+        state.loading = false;
+        state.error = '';
+        _cmListCache[perfId] = { total: 0, items: [] };
+        wrap._cmState = state;
+        renderCommentsPanel(wrap, state);
+        return;
+      }
+      state.items = [];
+      state.error = '';
+    }
+    state.loading = true;
+    wrap._cmState = state;
+    renderCommentsPanel(wrap, state);
+
+    fetchCommentsPage(perfId, state.items.length)
+      .then(function (res) {
+        state.loading = false;
+        if (!res.ok) {
+          state.error = (res.data && res.data.error) || '评论加载失败';
+        } else {
+          state.total = Number(res.data.total) || 0;
+          var totalAll = Number(res.data.total_all != null ? res.data.total_all : state.total) || 0;
+          state.items = state.items.concat(res.data.comments || []);
+          _cmCache[perfId] = totalAll;
+          if (state.items.length <= _cmPageSize) {
+            _cmListCache[perfId] = { total: state.total, total_all: totalAll, items: state.items.slice() };
+          }
+          paintCommentToggles();
+        }
+        renderCommentsPanel(wrap, state);
+      })
+      .catch(function () {
+        state.loading = false;
+        state.error = '网络错误，请稍后重试';
+        renderCommentsPanel(wrap, state);
+      });
+  }
+
+  function toggleComments(btn) {
+    var wrap = btn.closest('.perf-comments-wrap');
+    if (!wrap) return;
+    var panel = wrap.querySelector('.perf-comments-panel');
+    if (!panel) return;
+    var expanded = btn.getAttribute('aria-expanded') === 'true';
+    var next = !expanded;
+    btn.setAttribute('aria-expanded', next ? 'true' : 'false');
+    panel.hidden = !next;
+    if (next && !wrap._cmLoaded) {
+      wrap._cmLoaded = true;
+      loadComments(wrap, true);
+    }
+  }
+
+  function submitComment(btn) {
+    var wrap = btn.closest('.perf-comments-wrap');
+    if (!wrap || !window.Auth) return;
+    var perfId = wrap.getAttribute('data-perf-id');
+    var input = wrap.querySelector('.perf-comment-input');
+    var errEl = wrap.querySelector('.perf-comment-err');
+    if (!perfId || !input) return;
+    var content = input.value.trim();
+    if (!content) {
+      if (window.AppDialog && AppDialog.toast) AppDialog.toast('请输入评论内容', { type: 'warning' });
+      input.focus();
+      return;
+    }
+    if (errEl) errEl.hidden = true;
+    btn.disabled = true;
+    btn.textContent = '发送中…';
+    window.Auth.request('POST', '/api/comments', { performance_id: perfId, content: content })
+      .then(function (res) {
+        btn.disabled = false;
+        btn.textContent = '发表评论';
+        if (!res.ok) {
+          var errMsg = res.status === 401 ? '请先登录后再发表评论' : ((res.data && res.data.error) || '发表失败，请重试');
+          if (window.AppDialog && AppDialog.toast) AppDialog.toast(errMsg, { type: 'error' });
+          return;
+        }
+        var state = wrap._cmState || { items: [], total: 0, loading: false, error: '' };
+        if (res.data && res.data.comment) {
+          res.data.comment.replies = res.data.comment.replies || [];
+          state.items.unshift(res.data.comment);
+        }
+        state.total = Number(res.data && res.data.total != null ? res.data.total : state.items.length);
+        var totalAll = Number(res.data && res.data.total_all != null ? res.data.total_all : state.total);
+        _cmCache[perfId] = totalAll;
+        _cmListCache[perfId] = { total: state.total, total_all: totalAll, items: state.items.slice() };
+        wrap._cmState = state;
+        paintCommentToggles();
+        renderCommentsPanel(wrap, state);
+      })
+      .catch(function () {
+        btn.disabled = false;
+        btn.textContent = '发表评论';
+        if (window.AppDialog && AppDialog.toast) AppDialog.toast('网络错误，请稍后重试', { type: 'error' });
+      });
+  }
+
+  function deleteCommentItem(btn) {
+    var wrap = btn.closest('.perf-comments-wrap');
+    var id = btn.getAttribute('data-comment-id');
+    if (!wrap || !id || !window.Auth) return;
+    var perfId = wrap.getAttribute('data-perf-id');
+    btn.disabled = true;
+    window.Auth.request('DELETE', '/api/comments/' + encodeURIComponent(id))
+      .then(function (res) {
+        if (!res.ok) {
+          btn.disabled = false;
+          return;
+        }
+        var state = wrap._cmState;
+        if (state) {
+          state.items = state.items.filter(function (c) { return String(c.id) !== String(id); });
+          state.items.forEach(function (c) {
+            if (c.replies && c.replies.length) {
+              c.replies = c.replies.filter(function (r) { return String(r.id) !== String(id); });
+            }
+          });
+          state.total = Number(res.data && res.data.total != null ? res.data.total : state.items.length);
+          var totalAll = Number(res.data && res.data.total_all != null ? res.data.total_all : Math.max(0, (_cmCache[perfId] || 1) - 1));
+          _cmCache[perfId] = totalAll;
+          _cmListCache[perfId] = { total: state.total, total_all: totalAll, items: state.items.slice() };
+          paintCommentToggles();
+          renderCommentsPanel(wrap, state);
+        }
+      })
+      .catch(function () { btn.disabled = false; });
+  }
+
+  function closeAllCommentMenus(exceptMenu) {
+    var menus = document.querySelectorAll('#modal-body .perf-comment-menu');
+    for (var i = 0; i < menus.length; i++) {
+      if (menus[i] !== exceptMenu && !menus[i].hidden) {
+        menus[i].hidden = true;
+        var b = menus[i].parentNode && menus[i].parentNode.querySelector('.perf-comment-more-btn');
+        if (b) b.setAttribute('aria-expanded', 'false');
+      }
+    }
+  }
+
+  function findCommentInState(state, commentId) {
+    if (!state || !state.items) return null;
+    for (var i = 0; i < state.items.length; i++) {
+      if (String(state.items[i].id) === String(commentId)) return state.items[i];
+      var replies = state.items[i].replies || [];
+      for (var j = 0; j < replies.length; j++) {
+        if (String(replies[j].id) === String(commentId)) return replies[j];
+      }
+    }
+    return null;
+  }
+
+  function toggleCommentMenu(btn) {
+    var wrap = btn.closest('.perf-comment-more-wrap');
+    var menu = wrap && wrap.querySelector('.perf-comment-menu');
+    if (!menu) return;
+    var nextOpen = menu.hidden;
+    closeAllCommentMenus(menu);
+    menu.hidden = !nextOpen;
+    btn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+  }
+
+  function handleCommentMenuAction(itemBtn) {
+    var act = itemBtn.getAttribute('data-cm-act');
+    var id = itemBtn.getAttribute('data-comment-id');
+    var wrap = itemBtn.closest('.perf-comments-wrap');
+    if (!wrap || !id) return;
+    var perfId = wrap.getAttribute('data-perf-id');
+    var c = findCommentInState(wrap._cmState, id);
+    closeAllCommentMenus(null);
+
+    if (act === 'copy') {
+      if (c && c.content && window.ShareUtils && ShareUtils.copyToClipboard) {
+        ShareUtils.copyToClipboard(c.content, function () {
+          if (window.AppDialog && AppDialog.toast) AppDialog.toast('已复制评论内容', { type: 'success' });
+        }, function () {
+          if (window.AppDialog && AppDialog.toast) AppDialog.toast('复制失败，请手动复制', { type: 'error' });
+        });
+      }
+      return;
+    }
+
+    if (act === 'report') {
+      var user = window.Auth && ((Auth.currentUser && Auth.currentUser()) || (Auth.cachedUser && Auth.cachedUser()));
+      if (!user) {
+        if (window.AppDialog && AppDialog.toast) AppDialog.toast('请先登录后再举报评论', { type: 'info' });
+        return;
+      }
+      if (!c) return;
+      if (window.AppDialog && AppDialog.prompt) {
+        AppDialog.prompt({
+          message: '举报 @' + c.username + '：' + String(c.content || '').slice(0, 60) + (String(c.content || '').length > 60 ? '…' : ''),
+          placeholder: '举报原因（选填）',
+          multiline: true,
+          confirmText: '提交举报'
+        }).then(function (extra) {
+          if (extra === null) return;
+          var trimmed = String(extra || '').trim();
+          var payload = '【举报评论 #' + c.id + ' @' + c.username + '】' +
+            (trimmed ? ('原因：' + trimmed + '｜') : '') +
+            String(c.content || '').slice(0, 120);
+          window.Auth.request('POST', '/api/issues', {
+            performance_id: perfId,
+            issue_type: 'other',
+            comment: payload.slice(0, 500)
+          }).then(function (res) {
+            if (res.ok) {
+              if (AppDialog.toast) AppDialog.toast('已提交举报，感谢反馈', { type: 'success' });
+            } else if (AppDialog.toast) {
+              AppDialog.toast((res.data && res.data.error) || '举报失败，请稍后重试', { type: 'error' });
+            }
+          }).catch(function () {
+            if (AppDialog.toast) AppDialog.toast('网络错误，请稍后重试', { type: 'error' });
+          });
+        });
+      }
+      return;
+    }
+
+    if (act === 'delete') {
+      if (window.AppDialog && AppDialog.confirm) {
+        AppDialog.confirm({
+          message: '确认删除这条评论？删除后不可恢复。',
+          confirmText: '确认删除',
+          danger: true
+        }).then(function (ok) {
+          if (ok) deleteCommentItem(itemBtn);
+        });
+      }
+    }
+  }
+
+  function openReplyBox(btn) {
+    var wrap = btn.closest('.perf-comments-wrap');
+    var thread = btn.closest('.perf-comment-thread');
+    if (!wrap || !thread) return;
+    var user = window.Auth && ((Auth.currentUser && Auth.currentUser()) || (Auth.cachedUser && Auth.cachedUser()));
+    if (!user) {
+      if (window.AppDialog && AppDialog.toast) AppDialog.toast('请先登录后再回复', { type: 'info' });
+      var panel = wrap.querySelector('.perf-comments-panel');
+      var tip = panel && panel.querySelector('.perf-comment-login-tip');
+      if (tip) {
+        tip.classList.add('is-flash');
+        setTimeout(function () { tip.classList.remove('is-flash'); }, 900);
+      }
+      return;
+    }
+    var state = wrap._cmState;
+    if (!state) return;
+    state.replyTo = {
+      id: Number(btn.getAttribute('data-comment-id')),
+      rootId: Number(thread.getAttribute('data-root-id')),
+      username: btn.getAttribute('data-reply-name') || ''
+    };
+    renderCommentsPanel(wrap, state);
+    var inp = wrap.querySelector('.perf-comment-reply-input');
+    if (inp) inp.focus();
+  }
+
+  function cancelReplyBox(btn) {
+    var wrap = btn.closest('.perf-comments-wrap');
+    if (!wrap || !wrap._cmState) return;
+    wrap._cmState.replyTo = null;
+    renderCommentsPanel(wrap, wrap._cmState);
+  }
+
+  function submitReply(btn) {
+    var wrap = btn.closest('.perf-comments-wrap');
+    if (!wrap || !wrap._cmState || !wrap._cmState.replyTo || !window.Auth) return;
+    var perfId = wrap.getAttribute('data-perf-id');
+    var state = wrap._cmState;
+    var input = wrap.querySelector('.perf-comment-reply-input');
+    var errEl = wrap.querySelector('.perf-comment-reply-err');
+    if (!perfId || !input) return;
+    var content = input.value.trim();
+    if (!content) {
+      if (window.AppDialog && AppDialog.toast) AppDialog.toast('请输入回复内容', { type: 'warning' });
+      input.focus();
+      return;
+    }
+    if (errEl) errEl.hidden = true;
+    btn.disabled = true;
+    btn.textContent = '发送中…';
+    window.Auth.request('POST', '/api/comments', {
+      performance_id: perfId,
+      parent_id: state.replyTo.id,
+      content: content
+    }).then(function (res) {
+      btn.disabled = false;
+      btn.textContent = '发送回复';
+      if (!res.ok) {
+        var errMsg = res.status === 401 ? '请先登录后再回复' : ((res.data && res.data.error) || '回复失败，请重试');
+        if (window.AppDialog && AppDialog.toast) AppDialog.toast(errMsg, { type: 'error' });
+        return;
+      }
+      if (res.data && res.data.comment) {
+        var rootId = Number(res.data.comment.parent_id || state.replyTo.rootId);
+        for (var i = 0; i < state.items.length; i++) {
+          if (Number(state.items[i].id) === rootId) {
+            state.items[i].replies = state.items[i].replies || [];
+            state.items[i].replies.push(res.data.comment);
+            break;
+          }
+        }
+      }
+      state.replyTo = null;
+      state.total = Number(res.data && res.data.total != null ? res.data.total : state.total);
+      var totalAll = Number(res.data && res.data.total_all != null ? res.data.total_all : ((_cmCache[perfId] || 0) + 1));
+      _cmCache[perfId] = totalAll;
+      _cmListCache[perfId] = { total: state.total, total_all: totalAll, items: state.items.slice() };
+      paintCommentToggles();
+      renderCommentsPanel(wrap, state);
+    }).catch(function () {
+      btn.disabled = false;
+      btn.textContent = '发送回复';
+      if (window.AppDialog && AppDialog.toast) AppDialog.toast('网络错误，请稍后重试', { type: 'error' });
+    });
   }
 
   /** 提前灌收藏态:歌手数据加载完成后把 favorited=true 的 id 写入 _fav(镜像 prefetchReactions 调用点);
@@ -306,15 +986,12 @@
     _favReady = true; // 预热后 _fav 即与后端一致 → 后续星态以 _fav 为唯一真源
   }
 
-  /** 行内小提示(登录引导 / 失败反馈;本站无 toast 组件,用反应条内弱提示,2.6s 后消失) */
+  /** 轻提示统一走 AppDialog.toast（登录引导 / 失败反馈，避免在反应条内插入凸出 DOM 节点） */
   function reactNote(el, html, extra) {
-    var prev = el.querySelector('.perf-react-note');
-    if (prev) prev.parentNode.removeChild(prev);
-    var note = document.createElement('span');
-    note.className = 'perf-react-note' + (extra ? ' ' + extra : '');
-    note.innerHTML = html;
-    el.appendChild(note);
-    setTimeout(function () { if (note.parentNode) note.parentNode.removeChild(note); }, 2600);
+    var msg = String(html || '').replace(/<[^>]+>/g, '').replace(/\s*·\s*去登录\s*$/, '').trim();
+    if (msg && window.AppDialog && typeof window.AppDialog.toast === 'function') {
+      window.AppDialog.toast(msg, { type: extra === 'err' ? 'error' : 'info' });
+    }
   }
 
   /** 点按瞬时反馈:底色短暂高亮后自动复原(登录引导/会话失效用,不产生真实记录)。cls 默认 reaction 的 rt-flash */
@@ -365,10 +1042,453 @@
     });
   }
 
-  /** 弹窗点击委托(modal-body 上绑一次):reaction 按钮 .rt-btn / 收藏星标 .perf-fav。
+  /* ---------- 问题反馈与纠错弹窗 (v14) ---------- */
+  var _issueModalEl = null;
+  var _currentIssuePerf = null;
+
+  function getPlatformText(url) {
+    var prov = clientProvider(url);
+    if (prov === 'bilibili') return 'B站';
+    if (prov === 'youtube') return 'YouTube';
+    return '网页链接';
+  }
+
+  function ensureIssueModal() {
+    if (_issueModalEl) return _issueModalEl;
+    var el = document.createElement('div');
+    el.id = 'perf-issue-modal';
+    el.className = 'perf-issue-modal';
+    el.setAttribute('role', 'dialog');
+    el.setAttribute('aria-modal', 'true');
+    el.setAttribute('aria-labelledby', 'perf-issue-title');
+    el.hidden = true;
+
+    el.innerHTML =
+      '<div class="perf-issue-backdrop" id="perf-issue-backdrop"></div>' +
+      '<div class="perf-issue-card">' +
+        '<header class="perf-issue-head">' +
+          '<div class="perf-issue-head__title-group">' +
+            '<h3 id="perf-issue-title" class="perf-issue-title">报错与反馈</h3>' +
+            '<p class="perf-issue-perf-desc" id="perf-issue-perf-desc"></p>' +
+          '</div>' +
+          '<button type="button" class="perf-issue-close" id="perf-issue-close" aria-label="关闭">' +
+            (window.Icons ? Icons.get('close') : '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 6L6 18M6 6l12 12"/></svg>') +
+          '</button>' +
+        '</header>' +
+        '<div class="perf-issue-body">' +
+          '<div class="perf-issue-branch">' +
+            '<div class="perf-issue-branch__header">' +
+              '<span class="perf-issue-branch__icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></span>' +
+              '<div class="perf-issue-branch__meta">' +
+                '<h4 class="perf-issue-branch__title">信息有误 / 信息不全</h4>' +
+                '<p class="perf-issue-branch__hint">曲目遗漏、年份或城市有误？可直接前往修改补充。</p>' +
+              '</div>' +
+              '<a class="btn btn--sm btn--ghost perf-issue-branch__action" id="perf-issue-draft-btn" href="#">去修改 / 补充 ↗</a>' +
+            '</div>' +
+          '</div>' +
+          '<div class="perf-issue-divider"><span>或反馈给管理员</span></div>' +
+          '<form id="perf-issue-form" class="perf-issue-form">' +
+            '<div class="perf-issue-radios">' +
+              '<label class="perf-issue-radio-label">' +
+                '<input type="radio" name="perf-issue-type" value="broken_link" checked>' +
+                '<span>视频 / 链接无法跳转或失效</span>' +
+              '</label>' +
+              '<label class="perf-issue-radio-label">' +
+                '<input type="radio" name="perf-issue-type" value="other">' +
+                '<span>其他问题 / 评论反馈</span>' +
+              '</label>' +
+            '</div>' +
+            '<div class="perf-issue-link-box" id="perf-issue-link-box">' +
+              '<p class="perf-issue-subhint">请选择失效的链接：</p>' +
+              '<div class="perf-issue-link-list" id="perf-issue-link-list"></div>' +
+            '</div>' +
+            '<div class="perf-issue-comment-box">' +
+              '<label for="perf-issue-comment" class="perf-issue-subhint" id="perf-issue-comment-label">补充说明（选填）：</label>' +
+              '<textarea id="perf-issue-comment" class="input perf-issue-textarea" rows="3" maxlength="500" placeholder="可说明哪个分 P 或视频无法播放..."></textarea>' +
+            '</div>' +
+            '<div class="perf-issue-foot">' +
+              '<p class="perf-issue-err" id="perf-issue-err" hidden></p>' +
+              '<button type="submit" class="btn btn--sm" id="perf-issue-submit-btn">提交反馈</button>' +
+            '</div>' +
+          '</form>' +
+        '</div>' +
+      '</div>';
+
+    document.body.appendChild(el);
+
+    var closeBtn = el.querySelector('#perf-issue-close');
+    var backdrop = el.querySelector('#perf-issue-backdrop');
+    var form = el.querySelector('#perf-issue-form');
+    var radioBtns = el.querySelectorAll('input[name="perf-issue-type"]');
+    var linkBox = el.querySelector('#perf-issue-link-box');
+    var commentLabel = el.querySelector('#perf-issue-comment-label');
+    var commentInput = el.querySelector('#perf-issue-comment');
+    var errEl = el.querySelector('#perf-issue-err');
+    var submitBtn = el.querySelector('#perf-issue-submit-btn');
+
+    function closeIssueModal() {
+      el.classList.remove('is-open');
+      setTimeout(function () {
+        el.hidden = true;
+        _currentIssuePerf = null;
+      }, 150);
+    }
+
+    el._closeIssueModal = closeIssueModal;
+
+    closeBtn.addEventListener('click', closeIssueModal);
+    backdrop.addEventListener('click', closeIssueModal);
+
+    /** 管理员在歌手页弹窗内若尚未解锁审核密码,弹出密码输入框原地解锁 */
+    function promptAdminUnlock() {
+      if (!window.AppDialog || !window.AppDialog.prompt) return Promise.resolve(false);
+      return window.AppDialog.prompt({
+        message: '请输入管理员审核密码以解锁删除权限：',
+        placeholder: '审核密码',
+        inputType: 'password',
+        confirmText: '解锁并继续'
+      }).then(function (pw) {
+        if (pw === null) return false;
+        if (!pw) {
+          AppDialog.toast('请输入审核密码', { type: 'warning' });
+          return false;
+        }
+        return window.Auth.request('POST', '/api/auth/admin-auth', { password: pw }).then(function (r) {
+          if (r.ok) {
+            if (window.Auth.me) window.Auth.me({ force: true });
+            return true;
+          }
+          AppDialog.toast((r.data && r.data.error) || '密码错误', { type: 'error' });
+          return false;
+        }).catch(function () {
+          AppDialog.toast('网络错误，请重试', { type: 'error' });
+          return false;
+        });
+      });
+    }
+
+    /** 管理员一键删除某演出的单条视频链接(仅剩 1 条时软删整场演出进回收站) */
+    var linkListBox = el.querySelector('#perf-issue-link-list');
+    if (linkListBox) {
+      linkListBox.addEventListener('click', function (ev) {
+        var delBtn = ev.target && ev.target.closest ? ev.target.closest('.perf-issue-link-del') : null;
+        if (!delBtn || delBtn.disabled || !_currentIssuePerf) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+
+        var perf = _currentIssuePerf;
+        var linkId = Number(delBtn.getAttribute('data-del-link-id'));
+        var realLinks = (perf.links || []).filter(function (l) { return !l.placeholder; });
+        var targetLink = null;
+        for (var i = 0; i < realLinks.length; i++) {
+          if (Number(realLinks[i].id) === linkId) { targetLink = realLinks[i]; break; }
+        }
+        if (!targetLink) return;
+
+        var plat = getPlatformText(targetLink.url);
+        var linkName = '[' + plat + '] ' + (targetLink.label || '视频链接');
+        var isLastLink = realLinks.length <= 1;
+        var hasTracks = !!(targetLink.is_full && perf.tracks && perf.tracks.length);
+
+        var confirmMsg;
+        var confirmText;
+        if (isLastLink) {
+          confirmMsg = '「' + linkName + '」是本场演出的最后一条视频，删除后将把整场演出「' + perf.title + '」下架移入回收站（7 天内可在审核台回收站恢复）。确定删除吗？';
+          confirmText = '删除整场并进回收站';
+        } else if (hasTracks) {
+          confirmMsg = '确定删除视频「' + linkName + '」吗？\n\n该视频绑定了本场 ' + perf.tracks.length + ' 首逐曲时间轴，删除后将同时清空对应时间轴（单条链接删除不进回收站，原链接会留存在审计日志）。';
+          confirmText = '确认删除视频';
+        } else {
+          confirmMsg = '确定删除视频「' + linkName + '」吗？\n\n删除后将立即从本场演出移除（单条链接删除不进回收站，原链接会留存在审计日志）。';
+          confirmText = '确认删除视频';
+        }
+
+        if (!window.AppDialog || !window.AppDialog.confirm) return;
+        window.AppDialog.confirm({
+          message: confirmMsg,
+          confirmText: confirmText,
+          danger: true
+        }).then(function (ok) {
+          if (!ok) return;
+
+          var doDeleteReq = function (retried) {
+            delBtn.disabled = true;
+            return window.Auth.request('DELETE', '/api/review/' + encodeURIComponent(perf.id) + '/links/' + encodeURIComponent(linkId))
+              .then(function (res) {
+                if (res.status === 403 && !retried) {
+                  delBtn.disabled = false;
+                  return promptAdminUnlock().then(function (unlocked) {
+                    if (unlocked) return doDeleteReq(true);
+                  });
+                }
+                if (!res.ok) {
+                  delBtn.disabled = false;
+                  AppDialog.toast((res.data && res.data.error) || '删除失败，请重试', { type: 'error' });
+                  return;
+                }
+                var data = res.data || {};
+                if (data.mode === 'perf_trashed') {
+                  closeIssueModal();
+                  removePerfFromCityModal(perf.id);
+                  try {
+                    window.dispatchEvent(new CustomEvent('dt:perf-deleted', { detail: { perfId: perf.id } }));
+                  } catch (e) {}
+                  AppDialog.toast('已将整场演出移入回收站（7 天内可在审核台恢复）', { type: 'info' });
+                } else {
+                  perf.links = (perf.links || []).filter(function (l) { return Number(l.id) !== linkId; });
+                  if (data.cleared_tracks) perf.tracks = [];
+                  refreshPerfCardInCityModal(perf);
+                  renderIssueLinkList(el, perf);
+                  try {
+                    window.dispatchEvent(new CustomEvent('dt:perf-link-deleted', {
+                      detail: { perfId: perf.id, linkId: linkId, clearedTracks: !!data.cleared_tracks }
+                    }));
+                  } catch (e) {}
+                  AppDialog.toast('已删除该视频链接', { type: 'info' });
+                }
+              }).catch(function () {
+                delBtn.disabled = false;
+                AppDialog.toast('网络异常，请重试', { type: 'error' });
+              });
+          };
+
+          var curU = (window.Auth.currentUser && window.Auth.currentUser()) || (window.Auth.cachedUser && window.Auth.cachedUser());
+          if (curU && !curU.admin_auth) {
+            promptAdminUnlock().then(function (unlocked) {
+              if (unlocked) doDeleteReq(true);
+            });
+          } else {
+            doDeleteReq(false);
+          }
+        });
+      });
+    }
+
+    for (var ri = 0; ri < radioBtns.length; ri++) {
+      radioBtns[ri].addEventListener('change', function () {
+        var isBroken = this.value === 'broken_link';
+        linkBox.hidden = !isBroken;
+        commentLabel.textContent = isBroken ? '补充说明（选填）：' : '反馈内容（必填）：';
+        commentInput.placeholder = isBroken ? '可说明哪个分 P 或视频无法播放...' : '请描述你遇到的问题或建议...';
+      });
+    }
+
+    form.addEventListener('submit', function (evt) {
+      evt.preventDefault();
+      if (!_currentIssuePerf) return;
+
+      var checkedRadio = el.querySelector('input[name="perf-issue-type"]:checked');
+      var issueType = checkedRadio ? checkedRadio.value : 'broken_link';
+      var comment = commentInput.value.trim();
+
+      var linkId = null;
+      if (issueType === 'broken_link') {
+        var checkedLink = el.querySelector('input[name="perf-issue-link"]:checked');
+        if (checkedLink && checkedLink.value) {
+          linkId = Number(checkedLink.value);
+        }
+      } else {
+        if (!comment) {
+          if (window.AppDialog && AppDialog.toast) AppDialog.toast('请输入反馈内容', { type: 'warning' });
+          commentInput.focus();
+          return;
+        }
+      }
+
+      if (errEl) errEl.hidden = true;
+      submitBtn.disabled = true;
+      submitBtn.textContent = '提交中...';
+
+      window.Auth.request('POST', '/api/issues', {
+        performance_id: _currentIssuePerf.id,
+        issue_type: issueType,
+        link_id: linkId,
+        comment: comment
+      }).then(function (res) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = '提交反馈';
+        if (res.ok) {
+          closeIssueModal();
+          if (window.AppDialog && window.AppDialog.toast) {
+            window.AppDialog.toast('反馈已提交，感谢你的协助！', { type: 'success' });
+          }
+        } else if (window.AppDialog && AppDialog.toast) {
+          AppDialog.toast((res.data && res.data.error) || '提交失败，请重试', { type: 'error' });
+        }
+      }).catch(function () {
+        submitBtn.disabled = false;
+        submitBtn.textContent = '提交反馈';
+        if (window.AppDialog && AppDialog.toast) AppDialog.toast('网络异常，请重试', { type: 'error' });
+      });
+    });
+
+    document.addEventListener('keydown', function (e) {
+      if (el.hidden) return;
+      var appDlg = document.getElementById('app-dialog');
+      if (appDlg && !appDlg.hidden) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeIssueModal();
+      }
+    });
+
+    _issueModalEl = el;
+    return el;
+  }
+
+  /** 渲染报错弹窗内的链接单选列表(管理员同帧附带无框删除图标钮) */
+  function renderIssueLinkList(el, perf) {
+    var linkListEl = el.querySelector('#perf-issue-link-list');
+    if (!linkListEl) return;
+    var user = (window.Auth && window.Auth.currentUser && window.Auth.currentUser()) || (window.Auth && window.Auth.cachedUser && window.Auth.cachedUser());
+    var isAdmin = !!(user && user.role === 'admin');
+    var links = (perf.links || []).filter(function (l) { return !l.placeholder; });
+    if (!links.length) {
+      linkListEl.innerHTML = '<span class="perf-issue-subhint">（本场演出暂无外部链接）</span>';
+      return;
+    }
+    var delIcon = window.Icons
+      ? Icons.get('delete')
+      : '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
+    var isOnlyOne = links.length === 1;
+    var linkItemsHtml = links.map(function (l, idx) {
+      var plat = getPlatformText(l.url);
+      var label = l.label || '视频链接';
+      var delBtnHtml = (isAdmin && l.id != null)
+        ? '<button type="button" class="ghost-icon-btn ghost-icon-btn--danger perf-issue-link-del" data-del-link-id="' + esc(String(l.id)) + '" title="' + (isOnlyOne ? '删除最后一条视频（将把整场演出移入回收站）' : '删除此视频链接') + '" aria-label="删除此视频链接">' + delIcon + '</button>'
+        : '';
+      return '<div class="perf-issue-link-row">' +
+        '<label class="perf-issue-link-item">' +
+          '<input type="radio" name="perf-issue-link" value="' + (l.id != null ? l.id : '') + '"' + (idx === 0 ? ' checked' : '') + '>' +
+          '<span title="[' + esc(plat) + '] ' + esc(label) + '">[' + esc(plat) + '] ' + esc(label) + '</span>' +
+        '</label>' +
+        delBtnHtml +
+      '</div>';
+    }).join('');
+    linkItemsHtml += '<label class="perf-issue-link-item">' +
+      '<input type="radio" name="perf-issue-link" value="">' +
+      '<span>其他 / 无法确定具体链接</span>' +
+    '</label>';
+    linkListEl.innerHTML = linkItemsHtml;
+  }
+
+  /** 删除单条视频后原地替换城市弹窗中的该演出卡片,保持滚动位置 */
+  function refreshPerfCardInCityModal(perf) {
+    var body = document.getElementById('modal-body');
+    if (!body) return;
+    var savedScroll = body.scrollTop;
+    for (var i = 0; i < rendered.length; i++) {
+      if (rendered[i].item.id === perf.id) {
+        var tmp = document.createElement('div');
+        tmp.innerHTML = buildPerf(perf);
+        var freshEl = tmp.firstElementChild;
+        if (freshEl && rendered[i].el && rendered[i].el.parentNode) {
+          rendered[i].el.replaceWith(freshEl);
+          rendered[i].el = freshEl;
+          paintReactionBars();
+          paintCommentToggles();
+          lazyFillCovers(freshEl);
+        }
+        break;
+      }
+    }
+    body.scrollTop = savedScroll;
+  }
+
+  /** 整场演出被软删进回收站后,从当前城市弹窗移除该卡并更新计数 */
+  function removePerfFromCityModal(perfId) {
+    for (var i = rendered.length - 1; i >= 0; i--) {
+      if (rendered[i].item.id === perfId) {
+        if (rendered[i].el && rendered[i].el.parentNode) rendered[i].el.remove();
+        rendered.splice(i, 1);
+      }
+    }
+    if (_currentCityData && Array.isArray(_currentCityData.items)) {
+      _currentCityData.items = _currentCityData.items.filter(function (it) { return it.id !== perfId; });
+      _currentCityData.count = _currentCityData.items.length;
+      var metaEl = document.getElementById('modal-meta');
+      if (metaEl) {
+        metaEl.textContent = _currentCityData.isUnknownCity
+          ? (_currentCityData.count + ' 场演出 · 知道拍摄城市？可点卡片左下角「?」补充修改')
+          : (_currentCityData.count + ' 场演出');
+      }
+    }
+    renderSortControl(rendered.length);
+    if (!rendered.length) close();
+  }
+
+  function openIssueModal(perf) {
+    var user = (window.Auth && window.Auth.currentUser && window.Auth.currentUser()) || (window.Auth && window.Auth.cachedUser && window.Auth.cachedUser());
+    if (!user) {
+      if (window.AppDialog && window.AppDialog.confirm) {
+        window.AppDialog.confirm({
+          title: '请先登录',
+          message: '提交失效链接或修改建议需登录账号，是否前往登录？',
+          confirmText: '去登录',
+          cancelText: '暂不'
+        }).then(function (ok) {
+          if (ok) location.href = '/profile';
+        });
+      } else {
+        location.href = '/profile';
+      }
+      return;
+    }
+
+    _currentIssuePerf = perf;
+    var el = ensureIssueModal();
+
+    // 头部演出摘要
+    var descEl = el.querySelector('#perf-issue-perf-desc');
+    var metaBits = [perf.title];
+    if (perf.date || perf.year) metaBits.push(perf.date || perf.year);
+    if (perf.city) metaBits.push(perf.city);
+    descEl.textContent = metaBits.join(' · ');
+
+    // 建议修改链接
+    var draftBtn = el.querySelector('#perf-issue-draft-btn');
+    var draftHref = '/submit?draft=' + encodeURIComponent(perf.id);
+    if (perf.singer) draftHref += '&singer=' + encodeURIComponent(perf.singer);
+    draftBtn.href = draftHref;
+
+    // 复位表单
+    var radios = el.querySelectorAll('input[name="perf-issue-type"]');
+    radios[0].checked = true;
+    el.querySelector('#perf-issue-link-box').hidden = false;
+    el.querySelector('#perf-issue-comment-label').textContent = '补充说明（选填）：';
+    var commentInput = el.querySelector('#perf-issue-comment');
+    commentInput.value = '';
+    commentInput.placeholder = '可说明哪个分 P 或视频无法播放...';
+    var errEl = el.querySelector('#perf-issue-err');
+    errEl.hidden = true;
+    errEl.textContent = '';
+    var submitBtn = el.querySelector('#perf-issue-submit-btn');
+    submitBtn.disabled = false;
+    submitBtn.textContent = '提交反馈';
+
+    // 链接列表(管理员同帧带删除图标钮)
+    renderIssueLinkList(el, perf);
+
+    el.hidden = false;
+    void el.offsetWidth;
+    el.classList.add('is-open');
+  }
+
+  /** 弹窗点击委托(modal-body 上绑一次):reaction 按钮 .rt-btn / 收藏星标 .perf-fav / 报错反馈 .perf-help-btn。
    *  reaction:已选再点 = DELETE 取消;否则 POST 添加;按服务端返回重绘(不做乐观更新) */
   function handleBodyClick(e) {
     if (!e.target || !e.target.closest) return;
+    var helpBtn = e.target.closest('.perf-help-btn');
+    if (helpBtn) {
+      e.preventDefault();
+      var perfId = helpBtn.getAttribute('data-perf-id');
+      var targetItem = null;
+      for (var ri = 0; ri < rendered.length; ri++) {
+        if (rendered[ri].item.id === perfId) { targetItem = rendered[ri].item; break; }
+      }
+      if (targetItem) openIssueModal(targetItem);
+      return;
+    }
     var shareBtn = e.target.closest('.perf-share');
     if (shareBtn) {
       e.preventDefault();
@@ -392,6 +1512,23 @@
     }
     var favBtn = e.target.closest('.perf-fav');
     if (favBtn) { if (window.Auth) { e.preventDefault(); handleFavClick(favBtn); } return; }
+    var cmToggle = e.target.closest('.perf-comments-toggle');
+    if (cmToggle) { e.preventDefault(); toggleComments(cmToggle); return; }
+    var cmSubmit = e.target.closest('.perf-comment-submit');
+    if (cmSubmit) { e.preventDefault(); submitComment(cmSubmit); return; }
+    var cmMore = e.target.closest('.perf-comment-more');
+    if (cmMore) { e.preventDefault(); loadComments(cmMore.closest('.perf-comments-wrap'), false); return; }
+    var cmMoreBtn = e.target.closest('.perf-comment-more-btn');
+    if (cmMoreBtn) { e.preventDefault(); toggleCommentMenu(cmMoreBtn); return; }
+    var cmMenuAct = e.target.closest('.perf-comment-menu__item');
+    if (cmMenuAct) { e.preventDefault(); handleCommentMenuAction(cmMenuAct); return; }
+    closeAllCommentMenus(null);
+    var cmReply = e.target.closest('.perf-comment-reply-btn');
+    if (cmReply) { e.preventDefault(); openReplyBox(cmReply); return; }
+    var cmReplyCancel = e.target.closest('.perf-comment-reply-cancel');
+    if (cmReplyCancel) { e.preventDefault(); cancelReplyBox(cmReplyCancel); return; }
+    var cmReplySubmit = e.target.closest('.perf-comment-reply-submit');
+    if (cmReplySubmit) { e.preventDefault(); submitReply(cmReplySubmit); return; }
     var btn = e.target.closest('.rt-btn');
     if (!btn || !window.Auth) return;
     e.preventDefault();
@@ -439,8 +1576,18 @@
     window.Auth.request(wasOn ? 'DELETE' : 'POST', '/api/reactions', { performance_id: perfId, type: type })
       .then(function (res) {
         if (res.ok && res.data && res.data.reactions) {
-          _rxCache[perfId] = res.data.reactions;
-          renderReactions(bar, res.data.reactions);
+          _rxCache[perfId] = {
+            counts: res.data.reactions.counts || {},
+            mine: res.data.reactions.mine || [],
+            _mineLoaded: true,
+          };
+          renderReactions(bar, _rxCache[perfId]);
+          // 同步失效当前歌手本地缓存时间戳,保证刷新页面能拉到最新 reaction 计数
+          try {
+            var m = location.pathname.match(/^\/singer\/([^/?#]+)/);
+            var suffix = m ? decodeURIComponent(m[1]) : '__all__';
+            sessionStorage.removeItem('perf_cache_ts_v1_' + suffix);
+          } catch (e) {}
         } else if (res.status === 401) {
           // 会话失效:回滚
           btn.classList.toggle('on', wasOn);
@@ -470,6 +1617,7 @@
   // 每次 open() 复位成默认 —— 不做跨弹窗持久化,行为可预测,且控件就在手边。
   var sortDir = 1;      // 1 = 最新在前(默认);-1 = 最早在前
   var rendered = [];    // [{ item, el }] 当次渲染的 item↔节点对照,切换排序时只挪这些节点
+  var _currentCityData = null;
   var SCROLL_INSET = 16; // 深链定位时目标卡距 #modal-body 顶部的留白(px)
 
   /** 排序键 —— **必须与卡片显示的时间同源**。卡片显示的是 `p.date`,date 不可用时才回退 `p.year`
@@ -484,12 +1632,8 @@
    *  也不能直接 localeCompare 原始串:空值字符串化成 ''/'null',其中 'null' 在字典序上排在
    *  '2015…' 之后 —— 倒序时会冒充"最新"窜到最前。空值必须沉底,不能靠字典序碰运气。 */
   function dateRank(p) {
-    var d = String(p && p.date != null ? p.date : '').trim();
-    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(d);
-    if (m) return (+m[1]) * 10000 + (+m[2]) * 100 + (+m[3]);
-    var y = /^(\d{4})$/.exec(d);
-    if (y) return (+y[1]) * 10000;
-    var fy = p ? Number(p.year) : NaN;   // date 不可用 → 与卡片显示同样的回退
+    if (window.Auth && window.Auth.dateRank) return window.Auth.dateRank(p, -1);
+    var fy = p ? Number(p.year) : NaN;
     return (isFinite(fy) && fy >= 1000) ? fy * 10000 : -1;
   }
 
@@ -563,9 +1707,12 @@
   function open(cityData, perfId) {
     var overlay = document.getElementById('modal');
     if (!overlay) return;
+    _currentCityData = cityData;
 
-    document.getElementById('modal-city').textContent = cityData.city;
-    document.getElementById('modal-meta').textContent = cityData.count + ' 场演出';
+    document.getElementById('modal-city').textContent = cityData.city || '地点待考';
+    document.getElementById('modal-meta').textContent = cityData.isUnknownCity
+      ? (cityData.count + ' 场演出 · 知道拍摄城市？可点卡片左下角「?」补充修改')
+      : (cityData.count + ' 场演出');
 
     sortDir = 1; // 每次打开复位默认
     var body = document.getElementById('modal-body');
@@ -574,9 +1721,22 @@
     // 记录 item↔节点对照,供排序切换原地重排
     rendered = items.map(function (it, i) { return { item: it, el: body.children[i] }; });
     renderSortControl(items.length);
-    // 反应条同步渲染(读缓存/空态)→ 与其它 UI 一起出现,不再等网络;缺失计数异步回填
+    // 反应条同步渲染(直接读 seedReactionCounts 灌入的计数)→ 与弹窗其它 UI 同帧出现;
+    // 若个别演出缺计数走兜底 ensureCounts;登录用户仅对该城市演出发 1 次 mine_only=1 补个人高亮
+    var cityPerfIds = items.map(function (i) { return i.id; }).filter(Boolean);
     paintReactionBars();
-    ensureCounts(items.map(function (i) { return i.id; }).filter(Boolean));
+    ensureCounts(cityPerfIds);
+    ensureMineReactions(cityPerfIds);
+    paintCommentToggles();
+    ensureCommentCounts(cityPerfIds);
+    // 打开城市弹窗后,后台预取本城有评论的演出首屏列表(优先深链目标,至多 6 场),点开评论秒出
+    var cmWarmIds = [];
+    if (perfId && _cmCache[perfId] !== 0) cmWarmIds.push(perfId);
+    for (var ci = 0; ci < items.length && cmWarmIds.length < 6; ci++) {
+      var cid = items[ci] && items[ci].id;
+      if (cid && cid !== perfId && (_cmCache[cid] == null || _cmCache[cid] > 0)) cmWarmIds.push(cid);
+    }
+    cmWarmIds.forEach(prefetchCommentList);
     // v10 懒填:无 cover_url 的白名单文字链接渐进换装封面(≤5 条,失败记会话 no-fill)。
     // 拿到 Promise 以便深链定位在封面换装(卡片高度变化)后复校。
     var lazyDone = lazyFillCovers(body);
@@ -626,6 +1786,12 @@
         history.replaceState(null, '', qs ? u.pathname + '?' + qs : u.pathname);
       }
     }
+    // 派发弹窗关闭全局事件，通知地图等组件恢复状态（如漫游自动续播）
+    try {
+      if (typeof window !== 'undefined' && window.dispatchEvent) {
+        window.dispatchEvent(new CustomEvent('dt:modal-close'));
+      }
+    } catch (e) {}
   }
 
   document.addEventListener('DOMContentLoaded', function () {
@@ -635,8 +1801,20 @@
     overlay.addEventListener('click', function (e) {
       if (e.target === overlay || e.target.classList.contains('modal-backdrop')) close();
     });
+    overlay.addEventListener('pointerdown', function (e) {
+      if (!e.target || !e.target.closest || !e.target.closest('.perf-comment-more-wrap')) {
+        closeAllCommentMenus(null);
+      }
+    });
     var bodyEl = document.getElementById('modal-body');
     if (bodyEl) bodyEl.addEventListener('click', handleBodyClick);
+    if (bodyEl) bodyEl.addEventListener('pointerdown', function (e) {
+      var t = e.target.closest('.perf-comments-toggle');
+      if (t) {
+        var w = t.closest('.perf-comments-wrap');
+        if (w) prefetchCommentList(w.getAttribute('data-perf-id'));
+      }
+    });
     // v10 封面图加载失败(图床 404/防盗链/大陆不可达 YT)→ .perf-cover 加 .is-broken,灰占位仍可点(不裂红)。
     // img 的 error 事件不冒泡,但在捕获阶段可达祖先 → capture=true。
     if (bodyEl) bodyEl.addEventListener('error', function (e) {
@@ -647,14 +1825,20 @@
       }
     }, true);
     document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') close();
+      if (e.key !== 'Escape') return;
+      if (_issueModalEl && !_issueModalEl.hidden) return;
+      var appDlg = document.getElementById('app-dialog');
+      if (appDlg && !appDlg.hidden) return;
+      close();
     });
   });
 
   root.Modal = {
     open: open,
     close: close,
+    seedReactionCounts: seedReactionCounts,
     prefetchReactions: prefetchReactions,
+    prefetchCommentCounts: prefetchCommentCounts,
     prefetchFavorites: prefetchFavorites,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -28,6 +28,8 @@
     var next = isLight() ? 'dark' : 'light';
     if (next === 'light') root.setAttribute('data-theme', 'light');
     else root.removeAttribute('data-theme');
+    var metaScheme = document.querySelector('meta[name="color-scheme"]');
+    if (metaScheme) metaScheme.content = next;
     try { localStorage.setItem('theme', next); } catch (e) { /* 隐私模式:仅本会话 */ }
     sync();
   });

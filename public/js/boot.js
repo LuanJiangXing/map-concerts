@@ -12,11 +12,21 @@
    一下夜间再变日间。
    ============================================================ */
 (function () {
+  var metaScheme = document.querySelector('meta[name="color-scheme"]');
   try {
     if (localStorage.getItem('theme') === 'light') {
       document.documentElement.setAttribute('data-theme', 'light');
+      if (metaScheme) metaScheme.content = 'light';
     }
   } catch (e) { /* 隐私模式:localStorage 不可用 → 保持默认夜间 */ }
+
+  // 同步恢复登录态标记:供 CSS 零闪动控制 [data-auth-only] 导航与面板元素
+  try {
+    var rawAuth = sessionStorage.getItem('auth_user');
+    if (rawAuth && rawAuth !== 'null') {
+      document.documentElement.setAttribute('data-auth', 'in');
+    }
+  } catch (e) {}
 
   // 门控只在 .js 下生效 —— JS 被禁用时页面完全可见(渐进增强)。
   document.documentElement.classList.add('js');

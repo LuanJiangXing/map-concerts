@@ -233,11 +233,12 @@
   function jumpUrl(base, sec, part) {
     try {
       var u = new URL(String(base || '').trim());
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
       u.searchParams.set('t', String(Math.floor(sec)));
       var p = Number(part);
       if (Number.isInteger(p) && p > 1) u.searchParams.set('p', String(p));
       return u.toString();
-    } catch (e) { return String(base || ''); }
+    } catch (e) { return ''; }
   }
 
   window.TrackTime = {

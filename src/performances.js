@@ -1,11 +1,25 @@
-/* src/performances.js —— 公开只读:演出(带过滤)。
+/* src/performances.js —— 公开只读:演出(带过滤 + 单条精确查询 + 边缘公开快照复用)。
  * 歌手列表已迁至 src/singers.js(handleSingers,过滤 active=1)。 */
-import { json, getSessionUser, attachLinks, attachTags, attachTracks } from './db.js';
+import {
+  json,
+  getSessionUser,
+  attachLinks,
+  attachTags,
+  attachTracks,
+  canonicalizeTracksFromTags,
+  attachCredits,
+  attachCommentCounts,
+  attachReactionCounts,
+} from './db.js';
+import { normalizeGeoOut, hasValidYear } from './cities.js';
+import { PUBLIC_CACHE_TTL, buildCacheKey, buildCacheControl } from './cache.js';
 
-export async function handlePerformances(request, env, url) {
+export async function handlePerformances(request, env, url, ctx) {
   const q = url.searchParams;
   const conds = ["status = 'approved'", 'is_deleted = 0'];
   const args = [];
+  const idParam = (q.get('id') || '').trim();
+  if (idParam) { conds.push('id = ?'); args.push(idParam); }
   const singer = q.get('singer');
   if (singer) { conds.push('singer = ?'); args.push(singer); }
   const year = q.get('year');
@@ -13,83 +27,181 @@ export async function handlePerformances(request, env, url) {
   const type = q.get('type');
   if (type) { conds.push('type = ?'); args.push(type); }
 
-  // 排序:按**卡片显示的那个时间**降序。与 public/js/modal.js 的 dateRank() 同一套取值规则,
-  // 两端必须给出同一次序(否则只读服务端顺序的消费者会看到另一种排列):
-  //   'YYYY-MM-DD' → 原样;只有年份 'YYYY' → 补 '-00-00';其余(含 ''/NULL/畸形)→ 用 year 兜底。
-  //
-  // **不能写成 `ORDER BY year DESC, date DESC`**:库里存在 year 与 date 不一致的记录
-  // (北京「中华情」year=2004 但 date=2001-01-07;高雄跨年 year=2013 但 date=2012-12-31)。
-  // 按 year 当主键会把北京那条排到 2001-05-27 之前,而卡片上印的是 2001-01-07 —— 顺序与
-  // 内容自相矛盾(2026-09-12 用户实测报出)。列表按什么显示,就得按什么排。
-  const { results } = await env.DB.prepare(
-    'SELECT id, singer, year, date, title, type, venue, city, lat, lng, verified, note ' +
-    'FROM performances WHERE ' + conds.join(' AND ') +
-    ' ORDER BY CASE' +
-    "   WHEN date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' THEN date" +
-    "   WHEN date GLOB '[0-9][0-9][0-9][0-9]' THEN date || '-00-00'" +
-    "   ELSE printf('%04d-00-00', year) END DESC"
-  ).bind(...args).all();
-
-  const perfs = results.map((p) => ({ ...p, verified: !!p.verified, links: [], tags: [], tracks: [] }));
-  await attachLinks(env, perfs);
-  await attachTags(env, perfs);
-  await attachTracks(env, perfs);
-  // v8 署名:作者 + 累计修订者(解析成 username 公开署名;仍不回发 user_id)
-  await attachCredits(env, perfs);
-
-  // 本人标记(不泄露 user_id,只给布尔):当前登录用户提交的演出 → 弹窗动作按钮显示「修改」而非「建议修改/补充」
-  const me = await getSessionUser(request, env);
-  if (me) {
-    const { results: mineRows } = await env.DB.prepare('SELECT id FROM performances WHERE user_id = ?').bind(me.id).all();
-    const mineSet = new Set(mineRows.map((r) => r.id));
-    perfs.forEach((p) => { p.mine = mineSet.has(p.id); });
-    // v9 收藏态(会话内动态布尔,镜像 mine):该用户收藏的演出 → 弹窗星标实心;只算当前请求,不落公共行/静态缓存
-    const { results: favRows } = await env.DB.prepare(
-      'SELECT performance_id FROM favorites WHERE user_id = ?'
-    ).bind(me.id).all();
-    const favSet = new Set(favRows.map((r) => r.performance_id));
-    perfs.forEach((p) => { p.favorited = favSet.has(p.id); });
+  const mineParam = q.get('mine');
+  const order = q.get('order');
+  const limitParam = q.get('limit');
+  let limit = null;
+  if (limitParam && /^\d+$/.test(limitParam)) {
+    limit = Math.min(Math.max(parseInt(limitParam, 10), 1), 50);
   }
-  perfs.forEach((p) => {
-    if (p.mine === undefined) p.mine = false;
-    if (p.favorited === undefined) p.favorited = false;
+
+  // 登录态快路径: 公共演出主数据(含 reaction_counts 与 order=approved 最近更新)不随用户变化,
+  // 仅 mine/favorited 与用户绑定。命中 CF Edge Cache 时直接复用公开快照,仅按最小范围补个人布尔。
+  const canCache = typeof caches !== 'undefined' && !!ctx && typeof ctx.waitUntil === 'function' && mineParam !== '1';
+  const baseCacheKey = canCache ? buildCacheKey(url) : null;
+
+  const mePromise = getSessionUser(request, env);
+  const cacheHitPromise = baseCacheKey ? caches.default.match(baseCacheKey).catch(() => null) : Promise.resolve(null);
+  const [me, cacheHit] = await Promise.all([mePromise, cacheHitPromise]);
+
+  if (mineParam === '1') {
+    if (!me) return json([]);
+    conds.push('user_id = ?');
+    args.push(me.id);
+  }
+
+  if (cacheHit && cacheHit.status === 200) {
+    try {
+      const perfs = await cacheHit.json();
+      if (Array.isArray(perfs)) {
+        if (me && perfs.length) {
+          if (order === 'approved') {
+            // 首页最近更新至多 50 条(通常 5 条): 按主键 IN 精准判断 mine, 仅读 ≤5 行
+            const pIds = perfs.map((p) => p.id).filter(Boolean);
+            const ph = pIds.map(() => '?').join(',');
+            const mineRes = pIds.length
+              ? await env.DB.prepare(`SELECT id FROM performances WHERE id IN (${ph}) AND user_id = ?`).bind(...pIds, me.id).all()
+              : { results: [] };
+            const mineSet = new Set((mineRes.results || []).map((r) => r.id));
+            perfs.forEach((p) => { p.mine = mineSet.has(p.id); });
+          } else {
+            // 读优化(v17): 带 id 或 singer 时收窄 user_id 扫描范围, 命中 idx_perf_user_singer_del / 主键
+            const mineQuery = idParam
+              ? env.DB.prepare('SELECT id FROM performances WHERE id = ? AND user_id = ?').bind(idParam, me.id).all()
+              : (singer
+                ? env.DB.prepare('SELECT id FROM performances WHERE user_id = ? AND singer = ? AND is_deleted = 0').bind(me.id, singer).all()
+                : env.DB.prepare('SELECT id FROM performances WHERE user_id = ? AND is_deleted = 0').bind(me.id).all());
+            const favQuery = idParam
+              ? env.DB.prepare('SELECT performance_id FROM favorites WHERE user_id = ? AND performance_id = ?').bind(me.id, idParam).all()
+              : env.DB.prepare('SELECT performance_id FROM favorites WHERE user_id = ?').bind(me.id).all();
+            const [mineRes, favRes] = await Promise.all([mineQuery, favQuery]);
+            const mineSet = new Set((mineRes.results || []).map((r) => r.id));
+            const favSet = new Set((favRes.results || []).map((r) => r.performance_id));
+            perfs.forEach((p) => {
+              p.mine = mineSet.has(p.id);
+              p.favorited = favSet.has(p.id);
+            });
+          }
+        }
+        return json(perfs);
+      }
+    } catch (e) { /* ignore cache parse error */ }
+  }
+
+  // 排序 1: order=approved (首页 Recent Updates 专用): 按审核上线时间倒序，仅含已公开歌手(active=1)
+  // 命中 idx_perf_status_del_reviewed(status, is_deleted, reviewed_at DESC, created_at DESC)
+  if (order === 'approved') {
+    let fastSql =
+      'SELECT p.id, p.singer, p.year, p.date, p.title, p.type, p.venue, p.city, ' +
+      "COALESCE(NULLIF(u.display_name, ''), u.username) AS submitted_by, p.user_id " +
+      'FROM performances p ' +
+      'JOIN singers s ON s.id = p.singer AND s.active = 1 ' +
+      'LEFT JOIN users u ON u.id = p.user_id ' +
+      'WHERE ' + conds.map((c) => 'p.' + c).join(' AND ') +
+      ' ORDER BY p.reviewed_at DESC, p.created_at DESC LIMIT ?';
+
+    args.push(limit || 5);
+
+    const { results } = await env.DB.prepare(fastSql).bind(...args).all();
+    const list = (results || []).map((p) => ({
+      id: p.id,
+      singer: p.singer,
+      year: hasValidYear(p.year) ? Number(p.year) : null,
+      date: p.date,
+      title: p.title,
+      type: p.type,
+      venue: p.venue,
+      city: p.city,
+      submitted_by: p.submitted_by || null,
+      mine: me ? (p.user_id === me.id) : false,
+    }));
+    if (baseCacheKey) {
+      const publicSnapshot = list.map((p) => ({ ...p, mine: false }));
+      const cacheRes = new Response(JSON.stringify(publicSnapshot), {
+        status: 200,
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'Cache-Control': buildCacheControl(PUBLIC_CACHE_TTL['/api/performances'], true),
+        },
+      });
+      ctx.waitUntil(caches.default.put(baseCacheKey, cacheRes).catch(() => {}));
+    }
+    return json(list);
+  }
+
+  // 排序 2: 默认按卡片显示的演出时间降序，仅含已公开歌手(active=1)；LEFT JOIN users 直接带出 submitted_by
+  let orderSql =
+    ' ORDER BY CASE' +
+    "   WHEN p.date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' THEN p.date" +
+    "   WHEN p.date GLOB '[0-9][0-9][0-9][0-9]' THEN p.date || '-00-00'" +
+    "   ELSE printf('%04d-00-00', p.year) END DESC";
+
+  let sql =
+    'SELECT p.id, p.singer, p.year, p.date, p.title, p.type, p.venue, p.city, p.lat, p.lng, p.verified, p.note, ' +
+    'p.created_at, p.reviewed_at, p.user_id, ' +
+    "COALESCE(NULLIF(u.display_name, ''), u.username) AS submitted_by " +
+    'FROM performances p ' +
+    'JOIN singers s ON s.id = p.singer AND s.active = 1 ' +
+    'LEFT JOIN users u ON u.id = p.user_id ' +
+    'WHERE ' + conds.map((c) => 'p.' + c).join(' AND ') + orderSql;
+
+  if (limit) {
+    sql += ' LIMIT ?';
+    args.push(limit);
+  }
+
+  const { results } = await env.DB.prepare(sql).bind(...args).all();
+
+  const perfs = results.map((p) => {
+    const out = {
+      ...normalizeGeoOut(p),
+      verified: !!p.verified,
+      links: [],
+      tags: [],
+      tracks: [],
+      comment_count: 0,
+      submitted_by: p.submitted_by || null,
+      mine: me ? (p.user_id === me.id) : false,
+      favorited: false,
+    };
+    delete out.user_id; // 严禁对外泄露 user_id
+    return out;
   });
 
+  const favQuery = (me && perfs.length)
+    ? (idParam
+      ? env.DB.prepare('SELECT performance_id FROM favorites WHERE user_id = ? AND performance_id = ?').bind(me.id, idParam).all()
+      : env.DB.prepare('SELECT performance_id FROM favorites WHERE user_id = ?').bind(me.id).all())
+    : Promise.resolve(null);
+
+  const [, , , , , , favRes] = await Promise.all([
+    attachLinks(env, perfs),
+    attachTags(env, perfs),
+    attachTracks(env, perfs, { deferCanonical: true }),
+    attachCredits(env, perfs, { hasAuthor: true }),
+    attachCommentCounts(env, perfs),
+    attachReactionCounts(env, perfs),
+    favQuery,
+  ]);
+  canonicalizeTracksFromTags(perfs);
+
+  if (me && favRes) {
+    const favSet = new Set((favRes.results || []).map((r) => r.performance_id));
+    perfs.forEach((p) => { p.favorited = favSet.has(p.id); });
+  }
+
+  // 公开快照落入边缘缓存(不含个人 mine/favorited),供后续登录/匿名请求复用
+  if (baseCacheKey) {
+    const publicSnapshot = perfs.map((p) => ({ ...p, mine: false, favorited: false }));
+    const cacheRes = new Response(JSON.stringify(publicSnapshot), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        'Cache-Control': buildCacheControl(PUBLIC_CACHE_TTL['/api/performances'], true),
+      },
+    });
+    ctx.waitUntil(caches.default.put(baseCacheKey, cacheRes).catch(() => {}));
+  }
+
   return json(perfs);
-}
-
-/** 附贡献署名:作者(performances.user_id 解析 username,可空)+ 修订者(performance_credits,累计去重)。
- *  数据库写入时已排除作者,这里仍防御性过滤一次(用户名全局唯一,比 id 安全)。 */
-async function attachCredits(env, perfs) {
-  if (!perfs.length) return;
-  const ids = perfs.map((p) => p.id);
-  const author = new Map();
-  const editors = new Map();
-  const CHUNK = 80;
-
-  for (let i = 0; i < ids.length; i += CHUNK) {
-    const chunk = ids.slice(i, i + CHUNK);
-    const ph = chunk.map(() => '?').join(',');
-    const { results: authRows } = await env.DB.prepare(
-      'SELECT p.id, u.username FROM performances p LEFT JOIN users u ON u.id = p.user_id WHERE p.id IN (' + ph + ')'
-    ).bind(...chunk).all();
-    for (const r of authRows || []) {
-      author.set(r.id, r.username);
-    }
-
-    const { results: credRows } = await env.DB.prepare(
-      'SELECT c.performance_id, u.username FROM performance_credits c JOIN users u ON u.id = c.user_id ' +
-      'WHERE c.performance_id IN (' + ph + ') ORDER BY c.created_at ASC, c.user_id ASC'
-    ).bind(...chunk).all();
-    for (const r of credRows || []) {
-      if (!editors.has(r.performance_id)) editors.set(r.performance_id, []);
-      editors.get(r.performance_id).push(r.username);
-    }
-  }
-
-  for (const p of perfs) {
-    const au = author.get(p.id) || null;
-    p.submitted_by = au;
-    p.editors = (editors.get(p.id) || []).filter((n) => n !== au);
-  }
 }

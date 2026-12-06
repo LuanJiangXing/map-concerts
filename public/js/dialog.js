@@ -34,7 +34,7 @@
       '<div class="app-dialog-card">' +
         '<header class="app-dialog-head">' +
           '<h3 id="app-dialog-title" class="app-dialog-title"></h3>' +
-          '<button type="button" id="app-dialog-close" class="ghost-icon-btn app-dialog-close" aria-label="关闭" title="关闭">' +
+          '<button type="button" id="app-dialog-close" class="app-dialog-close" aria-label="关闭" title="关闭">' +
             (root.Icons ? root.Icons.get('close') : '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>') +
           '</button>' +
         '</header>' +
@@ -69,15 +69,29 @@
     }
 
     function onConfirm() {
-      if (activeResolve) {
-        var res = activeResolve;
-        activeResolve = null;
-        if (dialogEl._isPrompt) {
-          var val = dialogEl._isMultiline ? textareaEl.value : inputEl.value;
-          res(val);
-        } else {
-          res(true);
+      if (dialogEl._isPrompt) {
+        var val = dialogEl._isMultiline ? textareaEl.value : inputEl.value;
+        if (dialogEl._validate) {
+          var errMsg = dialogEl._validate(val);
+          if (errMsg) {
+            if (typeof errMsg === 'string') toast(errMsg, { type: 'warning' });
+            var focusEl = dialogEl._isMultiline ? textareaEl : inputEl;
+            focusEl.focus();
+            return;
+          }
         }
+        if (activeResolve) {
+          var res = activeResolve;
+          activeResolve = null;
+          res(val);
+        }
+        hideDialog();
+        return;
+      }
+      if (activeResolve) {
+        var res2 = activeResolve;
+        activeResolve = null;
+        res2(true);
       }
       hideDialog();
     }
@@ -86,8 +100,14 @@
     cancelBtn.addEventListener('click', onDismiss);
     confirmBtn.addEventListener('click', onConfirm);
 
+    var downOnBackdrop = false;
+    dialogEl.addEventListener('pointerdown', function (e) {
+      downOnBackdrop = (e.target === dialogEl);
+    });
     dialogEl.addEventListener('click', function (e) {
-      if (e.target === dialogEl) onDismiss();
+      var shouldDismiss = downOnBackdrop && e.target === dialogEl;
+      downOnBackdrop = false;
+      if (shouldDismiss) onDismiss();
     });
 
     document.addEventListener('keydown', function (e) {
@@ -96,6 +116,7 @@
         e.preventDefault();
         onDismiss();
       } else if (e.key === 'Enter' && !dialogEl._isMultiline && (e.target === inputEl || e.target === confirmBtn)) {
+        if (e.isComposing || e.keyCode === 229) return;
         e.preventDefault();
         onConfirm();
       }
@@ -131,13 +152,15 @@
     el._isPrompt = false;
     el._isMultiline = false;
 
+    var cardEl = el.querySelector('.app-dialog-card');
     var titleEl = el.querySelector('#app-dialog-title');
     var msgEl = el.querySelector('#app-dialog-msg');
     var fieldEl = el.querySelector('#app-dialog-field');
     var cancelBtn = el.querySelector('#app-dialog-cancel');
     var confirmBtn = el.querySelector('#app-dialog-confirm');
 
-    titleEl.textContent = opts.title || '确认操作';
+    titleEl.textContent = opts.title || '';
+    if (cardEl) cardEl.classList.toggle('app-dialog-card--no-title', !opts.title);
     msgEl.textContent = opts.message || '';
     msgEl.hidden = !opts.message;
     fieldEl.hidden = true;
@@ -145,7 +168,7 @@
     cancelBtn.hidden = false;
     cancelBtn.textContent = opts.cancelText || '取消';
 
-    confirmBtn.textContent = opts.confirmText || '确定';
+    confirmBtn.textContent = opts.confirmText || opts.okText || '确定';
     confirmBtn.className = 'btn btn--sm' + (opts.danger ? ' btn--danger-solid' : '');
 
     el.hidden = false;
@@ -180,19 +203,21 @@
     el._isPrompt = false;
     el._isMultiline = false;
 
+    var cardEl = el.querySelector('.app-dialog-card');
     var titleEl = el.querySelector('#app-dialog-title');
     var msgEl = el.querySelector('#app-dialog-msg');
     var fieldEl = el.querySelector('#app-dialog-field');
     var cancelBtn = el.querySelector('#app-dialog-cancel');
     var confirmBtn = el.querySelector('#app-dialog-confirm');
 
-    titleEl.textContent = opts.title || '提示';
+    titleEl.textContent = opts.title || '';
+    if (cardEl) cardEl.classList.toggle('app-dialog-card--no-title', !opts.title);
     msgEl.textContent = opts.message || '';
     msgEl.hidden = !opts.message;
     fieldEl.hidden = true;
 
     cancelBtn.hidden = true;
-    confirmBtn.textContent = opts.okText || '知道了';
+    confirmBtn.textContent = opts.okText || opts.confirmText || '知道了';
     confirmBtn.className = 'btn btn--sm';
 
     el.hidden = false;
@@ -220,7 +245,9 @@
 
     el._isPrompt = true;
     el._isMultiline = !!opts.multiline;
+    el._validate = typeof opts.validate === 'function' ? opts.validate : null;
 
+    var cardEl = el.querySelector('.app-dialog-card');
     var titleEl = el.querySelector('#app-dialog-title');
     var msgEl = el.querySelector('#app-dialog-msg');
     var fieldEl = el.querySelector('#app-dialog-field');
@@ -229,7 +256,8 @@
     var cancelBtn = el.querySelector('#app-dialog-cancel');
     var confirmBtn = el.querySelector('#app-dialog-confirm');
 
-    titleEl.textContent = opts.title || '请输入';
+    titleEl.textContent = opts.title || '';
+    if (cardEl) cardEl.classList.toggle('app-dialog-card--no-title', !opts.title);
     msgEl.textContent = opts.message || '';
     msgEl.hidden = !opts.message;
     fieldEl.hidden = false;
@@ -242,6 +270,7 @@
     } else {
       inputEl.hidden = false;
       textareaEl.hidden = true;
+      inputEl.type = opts.inputType || 'text';
       inputEl.value = opts.defaultValue || '';
       inputEl.placeholder = opts.placeholder || '';
     }
@@ -249,7 +278,7 @@
     cancelBtn.hidden = false;
     cancelBtn.textContent = opts.cancelText || '取消';
 
-    confirmBtn.textContent = opts.confirmText || '确定';
+    confirmBtn.textContent = opts.confirmText || opts.okText || '确定';
     confirmBtn.className = 'btn btn--sm' + (opts.danger ? ' btn--danger-solid' : '');
 
     el.hidden = false;

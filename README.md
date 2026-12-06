@@ -25,14 +25,15 @@ It aggregates concert tours, music festivals, fan meetings, and acoustic session
 
 ## Key Features
 
-- **Interactive World Map**: Clustered city markers show live performance history; clicking a city opens a rich modal with setlists and video embeds.
-- **Video Integration & Song Timestamps**: Seamlessly parses Bilibili and YouTube links with automated cover backfill, providing one-click song-by-song setlist navigation.
-- **Community Contribution & Review**:
+- **Interactive World Map & Tour Footprint**: Clustered city markers and animated tour-footprint timelines show live performance history; clicking a city opens a rich modal with setlists, video covers, and unknown-location staging.
+- **Today in History**: Highlights historical performances from the same calendar date on both the homepage and individual artist pages.
+- **Video Integration & Song Timestamps**: Parses Bilibili and YouTube links with cover lookup, providing one-click song-by-song setlist navigation.
+- **Community Contribution & Discussion**:
   - Built-in user authentication (PBKDF2-SHA256 salted hashes, zero external OAuth/auth dependencies).
-  - Submit new shows, add missing links, or propose revisions to existing events through an edit-draft merge workflow.
+  - Submit new shows, propose revisions through an edit-draft merge workflow, report broken links, and discuss performances in comments.
   - Interactive reaction emojis (🐐 GOAT, 💀 Killed it, ❤️ Moved, 👎 Flopped, ✅ Attended, ❌ Streamed) and favorites collection.
-- **Moderation Dashboard**: Visual administrative review system (`/review`) with draft diffs and audit controls.
-- **Ultra-lightweight Full-Stack Architecture**: Runs natively on Cloudflare Workers + D1 database + static assets, with zero client bundling frameworks and sub-second cold starts.
+- **Moderation Dashboard**: Visual administrative review console (`/review`) for submissions, edit drafts, issue reports, singers, tags, comments, analytics, and audit logs.
+- **Ultra-lightweight Full-Stack Architecture**: Runs natively on Cloudflare Workers + D1 database + Edge Cache API + static assets, with zero client bundling frameworks and sub-second cold starts.
 
 ---
 

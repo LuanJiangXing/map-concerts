@@ -17,6 +17,32 @@ export const SONG_CATEGORY = '歌曲';
 const MAX_BATCH_NAMES = 50;
 const MAX_TAG_IDS = 50;
 const MAX_ALIASES = 20;
+const D1_CHUNK = 80;
+
+/** 批量校验并删除标签(按 80 条分片,避免超过 D1 100 参数上限;全部校验通过后才删) */
+async function deleteTagsByIds(env, rawIds) {
+  const ids = [...new Set(rawIds)];
+  const validIds = [];
+  for (let i = 0; i < ids.length; i += D1_CHUNK) {
+    const chunk = ids.slice(i, i + D1_CHUNK);
+    const { results: tags } = await env.DB.prepare(
+      `SELECT t.id, c.name AS cat_name FROM tags t
+       JOIN tag_categories c ON c.id = t.category_id
+       WHERE t.id IN (${chunk.map(() => '?').join(',')})`
+    ).bind(...chunk).all();
+    for (const t of tags) {
+      if (AUTO_CATEGORIES.includes(t.cat_name)) throw new HttpError(400, '自动标签不可删除');
+      validIds.push(t.id);
+    }
+  }
+  for (let i = 0; i < validIds.length; i += D1_CHUNK) {
+    const chunk = validIds.slice(i, i + D1_CHUNK);
+    const ph = chunk.map(() => '?').join(',');
+    await env.DB.prepare(`DELETE FROM performance_tags WHERE tag_id IN (${ph})`).bind(...chunk).run();
+    await env.DB.prepare(`DELETE FROM tags WHERE id IN (${ph})`).bind(...chunk).run();
+  }
+  return validIds.length;
+}
 
 /** 归一化键:NFKC(全半角折叠)→ 小写 → 去空白。只折叠 Unicode/大小写/空格差异;
  *  中文数字↔阿拉伯留给别名。前后端保持同式(见 public/js/singer-tag-util.js)。 */
@@ -84,8 +110,9 @@ export async function syncAutoTags(env, perf) {
   if (perf.type) {
     tagIds.push(await ensureApprovedTag(env, typeCatId, String(perf.type)));
   }
-  if (perf.year != null && perf.year !== '') {
-    tagIds.push(await ensureApprovedTag(env, yearCatId, String(perf.year)));
+  const yn = (perf.year != null && perf.year !== '') ? Number(perf.year) : NaN;
+  if (Number.isInteger(yn) && yn >= 1900 && yn <= 2100) {
+    tagIds.push(await ensureApprovedTag(env, yearCatId, String(yn)));
   }
 
   // 先删该演出在自动类别下的旧关联,再插当前值
@@ -118,34 +145,46 @@ export async function replacePerfNonAutoTags(env, perfId, tagIds) {
   }
 }
 
-/* ---------- 公开目录 GET /api/tags(?singer= 按歌手过滤计数,不传保持全库) ----------
+/* ---------- 公开目录 GET /api/tags(?singer= 按歌手过滤计数;?admin=1 全量含未公开歌手) ----------
  * v6:歌曲类别身份=(歌手,歌名)。带 ?singer= 时「歌曲」类别只列该歌手的已收录歌
- * (不含 '' 游离/未归属);非歌曲类别保持全量(仅计数按该歌手)。 */
-async function handlePublicTags(env, singer) {
-  const args = [];
-  // 计数条件放 CASE 里而非 WHERE:无该歌手演出的标签仍以 count=0 出现(歌曲类别列表已被 singer 收窄)
-  let countCond = "p.status = 'approved' AND p.is_deleted = 0";
-  let whereExtra = '';
+ * (不含 '' 游离/未归属);非歌曲类别保持全量(仅计数按该歌手)。
+ * 公开态(非 admin=1)仅统计已公开歌手(active=1)演出并隐藏未公开歌手的歌曲标签。 */
+async function handlePublicTags(env, singer, { admin = false } = {}) {
+  const countArgs = [];
+  const filterArgs = [];
+  // 读优化(v17): 先在 CTE 中按 idx_perf_singer_status_del 过滤目标歌手的已通过演出并聚合计数,
+  // 再 LEFT JOIN 回 tags, 彻底消除无条件全扫 7,372 行 performance_tags(单次查 tank 从 12,426 行降至 ~600 行)。
+  let cteJoin = admin ? '' : 'JOIN singers ps ON ps.id = p.singer AND ps.active = 1';
+  let cteWhere = "p.status = 'approved' AND p.is_deleted = 0";
   if (singer) {
-    countCond += ' AND p.singer = ?';
-    args.push(singer);
-    whereExtra = ' AND (c.name <> ? OR t.singer_id = ?)';
-    args.push(SONG_CATEGORY, singer);
+    cteWhere += ' AND p.singer = ?';
+    countArgs.push(singer);
+  }
+  let whereExtra = admin ? '' : " AND (t.singer_id = '' OR s.active = 1)";
+  if (singer) {
+    whereExtra += ' AND (c.name <> ? OR t.singer_id = ?)';
+    filterArgs.push(SONG_CATEGORY, singer);
   }
   const { results } = await env.DB.prepare(
-    `SELECT c.id AS category_id, c.name AS category_name, c.sort_order,
+    `WITH perf_counts AS (
+       SELECT pt.tag_id, COUNT(*) AS cnt
+       FROM performances p
+       ${cteJoin}
+       JOIN performance_tags pt ON pt.performance_id = p.id
+       WHERE ${cteWhere}
+       GROUP BY pt.tag_id
+     )
+     SELECT c.id AS category_id, c.name AS category_name, c.sort_order,
             t.id AS tag_id, t.name AS tag_name, t.aliases, t.singer_id AS tag_singer_id,
             s.name_zh AS singer_name,
-            COUNT(CASE WHEN ${countCond} THEN 1 END) AS cnt
+            COALESCE(pc.cnt, 0) AS cnt
      FROM tag_categories c
      JOIN tags t ON t.category_id = c.id
      LEFT JOIN singers s ON s.id = t.singer_id
-     LEFT JOIN performance_tags pt ON pt.tag_id = t.id
-     LEFT JOIN performances p ON p.id = pt.performance_id
+     LEFT JOIN perf_counts pc ON pc.tag_id = t.id
      WHERE c.status = 'approved' AND t.status = 'approved'${whereExtra}
-     GROUP BY t.id, c.id, c.sort_order
      ORDER BY c.sort_order, c.id, t.name`
-  ).bind(...args).all();
+  ).bind(...countArgs, ...filterArgs).all();
   const byCat = new Map();
   for (const r of results) {
     if (!byCat.has(r.category_id)) {
@@ -159,7 +198,7 @@ async function handlePublicTags(env, singer) {
   const categories = [...byCat.values()].sort(
     (a, b) => (a.sort_order - b.sort_order) || (a.id < b.id ? -1 : 1)
   );
-  return json({ categories });
+  return json({ categories }, 200, admin ? { 'Cache-Control': 'private, no-store' } : {});
 }
 
 /* ---------- 提案列表 GET /api/tags/proposals ---------- */
@@ -277,24 +316,8 @@ async function handleTagPatch(request, env) {
     const op = String(body.op || '');
     if (!ids.length || !['approve', 'reject', 'delete'].includes(op)) throw new HttpError(400, '参数错误');
     if (op === 'delete') {
-      const { results: tags } = await env.DB.prepare(
-        `SELECT t.id, c.name AS cat_name FROM tags t
-         JOIN tag_categories c ON c.id = t.category_id
-         WHERE t.id IN (${ids.map(() => '?').join(',')})`
-      ).bind(...ids).all();
-      for (const t of tags) {
-        if (AUTO_CATEGORIES.includes(t.cat_name)) throw new HttpError(400, '自动标签不可删除');
-      }
-      if (tags.length) {
-        const validIds = tags.map((t) => t.id);
-        await env.DB.prepare(
-          `DELETE FROM performance_tags WHERE tag_id IN (${validIds.map(() => '?').join(',')})`
-        ).bind(...validIds).run();
-        await env.DB.prepare(
-          `DELETE FROM tags WHERE id IN (${validIds.map(() => '?').join(',')})`
-        ).bind(...validIds).run();
-      }
-      return json({ ok: true, deleted: tags.length });
+      const deleted = await deleteTagsByIds(env, ids);
+      return json({ ok: true, deleted });
     }
     for (const id of ids) {
       if (op === 'approve') await approveProposal(env, id);
@@ -305,24 +328,8 @@ async function handleTagPatch(request, env) {
   if (action === 'batch_delete') {
     const ids = (Array.isArray(body.ids) ? body.ids : []).map(String).filter(Boolean).slice(0, 500);
     if (!ids.length) throw new HttpError(400, '请选择要删除的标签');
-    const { results: tags } = await env.DB.prepare(
-      `SELECT t.id, c.name AS cat_name FROM tags t
-       JOIN tag_categories c ON c.id = t.category_id
-       WHERE t.id IN (${ids.map(() => '?').join(',')})`
-    ).bind(...ids).all();
-    for (const t of tags) {
-      if (AUTO_CATEGORIES.includes(t.cat_name)) throw new HttpError(400, '自动标签不可删除');
-    }
-    if (tags.length) {
-      const validIds = tags.map((t) => t.id);
-      await env.DB.prepare(
-        `DELETE FROM performance_tags WHERE tag_id IN (${validIds.map(() => '?').join(',')})`
-      ).bind(...validIds).run();
-      await env.DB.prepare(
-        `DELETE FROM tags WHERE id IN (${validIds.map(() => '?').join(',')})`
-      ).bind(...validIds).run();
-    }
-    return json({ ok: true, deleted: tags.length });
+    const deleted = await deleteTagsByIds(env, ids);
+    return json({ ok: true, deleted });
   }
   throw new HttpError(400, 'action 无效');
 }
@@ -335,24 +342,8 @@ async function handleTagDelete(request, env, url) {
   if (type === 'batch' || idsParam) {
     const ids = idsParam.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 500);
     if (!ids.length) throw new HttpError(400, '缺少 ids');
-    const { results: tags } = await env.DB.prepare(
-      `SELECT t.id, c.name AS cat_name FROM tags t
-       JOIN tag_categories c ON c.id = t.category_id
-       WHERE t.id IN (${ids.map(() => '?').join(',')})`
-    ).bind(...ids).all();
-    for (const t of tags) {
-      if (AUTO_CATEGORIES.includes(t.cat_name)) throw new HttpError(400, '自动标签不可删除');
-    }
-    if (tags.length) {
-      const validIds = tags.map((t) => t.id);
-      await env.DB.prepare(
-        `DELETE FROM performance_tags WHERE tag_id IN (${validIds.map(() => '?').join(',')})`
-      ).bind(...validIds).run();
-      await env.DB.prepare(
-        `DELETE FROM tags WHERE id IN (${validIds.map(() => '?').join(',')})`
-      ).bind(...validIds).run();
-    }
-    return json({ ok: true, deleted: tags.length });
+    const deleted = await deleteTagsByIds(env, ids);
+    return json({ ok: true, deleted });
   }
   if (!id) throw new HttpError(400, '缺少 id');
   if (type === 'category') {
@@ -444,10 +435,14 @@ export async function applyPerfFieldPatch(env, id, patch) {
   let changed = false;
   let newYear = p.year;
   let newType = p.type;
-  if (patch.year !== undefined && patch.year !== null && String(patch.year).trim() !== '') {
-    const y = Number(patch.year);
-    if (!Number.isInteger(y) || y < 1900 || y > 2100) throw new HttpError(400, '年份需在 1900-2100');
-    if (Number(p.year) !== y) { newYear = y; changed = true; }
+  if (patch.year !== undefined) {
+    if (patch.year === null || String(patch.year).trim() === '') {
+      if (Number(p.year) !== 0) { newYear = 0; changed = true; }
+    } else {
+      const y = Number(patch.year);
+      if (!Number.isInteger(y) || y < 1900 || y > 2100) throw new HttpError(400, '年份需在 1900-2100（不详请留空）');
+      if (Number(p.year) !== y) { newYear = y; changed = true; }
+    }
   }
   if (patch.type !== undefined && patch.type !== null) {
     const t = String(patch.type).trim();
@@ -510,8 +505,12 @@ export async function handleTags(request, env, url) {
   const method = request.method;
   const { pathname } = url;
 
-  // 公开:GET /api/tags(?singer= 按歌手过滤计数)
-  if (method === 'GET' && pathname === '/api/tags') return handlePublicTags(env, url.searchParams.get('singer'));
+  // 公开:GET /api/tags(?singer= 按歌手过滤计数;?admin=1 全量含未公开歌手,供审核后台)
+  if (method === 'GET' && pathname === '/api/tags') {
+    const admin = url.searchParams.get('admin') === '1';
+    if (admin) await requireAdminAuthed(request, env);
+    return handlePublicTags(env, url.searchParams.get('singer'), { admin });
+  }
 
   // 提案列表(admin,只读 → 不强制 CSRF,镜像 review GET)
   if (pathname === '/api/tags/proposals') {

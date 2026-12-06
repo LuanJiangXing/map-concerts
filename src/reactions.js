@@ -34,19 +34,37 @@ async function reactionState(env, perfId, userId) {
   return { counts, mine };
 }
 
-/** 批量读:ids → { [perfId]: { counts, mine } };公开(未登录 mine=[]) */
+/** 批量读:ids → { [perfId]: { counts, mine } };公开(未登录 mine=[])
+ *  读优化(v17): 支持 mine_only=1 轻模式(歌手页公开计数已并入 /api/performances,
+ *  登录用户打开城市弹窗时仅查当前城市演出自己的 mine 高亮态;未登录直接 0 次 D1 返回)。 */
 async function readBatch(request, env, url) {
   let raw = String(url.searchParams.get('ids') || url.searchParams.get('id') || '');
+  const mineOnly = url.searchParams.get('mine_only') === '1';
   const ids = Array.from(new Set(raw.split(',').map((s) => s.trim()).filter(Boolean)));
   if (ids.length > MAX_IDS) throw new HttpError(400, '单次最多 ' + MAX_IDS + ' 场演出');
   for (const id of ids) {
     if (!ID_RE.test(id)) throw new HttpError(400, '非法演出 id');
   }
   const out = {};
-  for (const id of ids) out[id] = { counts: { ...ZERO }, mine: [] };
+  for (const id of ids) out[id] = mineOnly ? { mine: [] } : { counts: { ...ZERO }, mine: [] };
   if (!ids.length) return json({ reactions: out });
 
   const ph = ids.map(() => '?').join(',');
+  if (mineOnly) {
+    const me = await getSessionUser(request, env);
+    if (me) {
+      const { results: mineRows } = await env.DB.prepare(
+        `SELECT performance_id, type FROM reactions
+         WHERE performance_id IN (${ph}) AND user_id = ?`
+      ).bind(...ids, me.id).all();
+      for (const r of mineRows) {
+        const st = out[r.performance_id];
+        if (st) st.mine.push(r.type);
+      }
+    }
+    return json({ reactions: out }, 200, { 'Cache-Control': 'private, no-store' });
+  }
+
   const { results: rows } = await env.DB.prepare(
     `SELECT performance_id, type, COUNT(*) AS n FROM reactions
      WHERE performance_id IN (${ph}) GROUP BY performance_id, type`

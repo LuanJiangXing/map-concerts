@@ -32,7 +32,12 @@ export async function readBody(request, maxBytes = 100 * 1024) {
   if (len > maxBytes) throw new HttpError(413, '请求体过大');
   const text = await request.text();
   if (text.length > maxBytes) throw new HttpError(413, '请求体过大'); // 权威校验(content-length 可伪造/缺失)
-  try { return JSON.parse(text); } catch { return {}; }
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
 }
 
 export function randomHex(n) {
@@ -51,7 +56,16 @@ export function getCookies(request) {
   const out = {};
   for (const pair of h.split(';')) {
     const i = pair.indexOf('=');
-    if (i > -1) out[pair.slice(0, i).trim()] = decodeURIComponent(pair.slice(i + 1).trim());
+    if (i > -1) {
+      const key = pair.slice(0, i).trim();
+      const raw = pair.slice(i + 1).trim();
+      if (!key) continue;
+      try {
+        out[key] = decodeURIComponent(raw);
+      } catch {
+        out[key] = raw;
+      }
+    }
   }
   return out;
 }
@@ -75,7 +89,7 @@ export async function getSessionUser(request, env) {
   const { results } = await env.DB.prepare(
     `SELECT u.id, u.username, u.role, u.display_name, u.created_at, u.avatar_url
      FROM sessions s JOIN users u ON u.id = s.user_id
-     WHERE s.id = ? AND s.expires_at > datetime('now')`
+     WHERE s.id = ? AND s.expires_at > datetime('now') AND u.role != 'banned'`
   ).bind(sid).all();
   return results[0] || null;
 }
@@ -97,7 +111,7 @@ export async function requireAdmin(request, env) {
 export function csrfCheck(request) {
   const token = getCookies(request)[CSRF_COOKIE];
   const header = request.headers.get('x-csrf-token') || '';
-  if (!token || !header || token !== header) throw new HttpError(403, 'CSRF 校验失败');
+  if (!token || !header || !timingSafeEqualStr(token, header)) throw new HttpError(403, 'CSRF 校验失败');
 }
 
 export function timingSafeEqualStr(a, b) {
@@ -131,14 +145,14 @@ export async function isSuperAdmin(env, userId) {
   return results.length > 0 && results[0].id === userId;
 }
 
-/** 限流:key+action 在窗口秒内计数超过 max 抛 429 */
+/** 限流:key+action 在窗口秒内计数达到 max 抛 429(先查后插,被拒请求不写表、不延长锁定期) */
 export async function checkRateLimit(env, key, action, windowSec, max) {
-  await env.DB.prepare('INSERT INTO rate_limits (key, action) VALUES (?, ?)').bind(key, action).run();
   const { results } = await env.DB.prepare(
     `SELECT COUNT(*) AS n FROM rate_limits
      WHERE key = ? AND action = ? AND created_at > datetime('now', '-' || ? || ' seconds')`
   ).bind(key, action, String(windowSec)).all();
-  if (Number(results[0].n) > max) throw new HttpError(429, '操作太频繁,请稍后再试');
+  if (Number(results[0].n) >= max) throw new HttpError(429, '操作太频繁,请稍后再试');
+  await env.DB.prepare('INSERT INTO rate_limits (key, action) VALUES (?, ?)').bind(key, action).run();
 }
 
 /* ---------- schema 引导 ---------- */
@@ -195,7 +209,7 @@ async function markOnce(env, key) {
  * 未来改 schema:改 runSchemaBootstrap 引导 SQL + 递增 SCHEMA_VERSION。迁移本身建议走 CLI
  * (`wrangler d1 execute davidtao-db --remote --file=…`,不经 Worker、不占 Worker 查询额度),
  * 别把请求路径上的懒引导当迁移主力。 */
-export const SCHEMA_VERSION = '13'; // v7: 软删回收站——performances.deleted_at;v8: reaction + 演出贡献署名;v9: 用户收藏 favorites;v10: 视频级封面/标题缓存 video_meta;v11: 逐曲时间轴分 P——performance_tracks.part;v12: 用户头像 users.avatar_url + 改名留痕 audit_log.detail;v13: 歌手用户微简介 singer_intros
+export const SCHEMA_VERSION = '17'; // v7: 软删回收站——performances.deleted_at;v8: reaction + 演出贡献署名;v9: 用户收藏 favorites;v10: 视频级封面/标题缓存 video_meta;v11: 逐曲时间轴分 P——performance_tracks.part;v12: 用户头像 users.avatar_url + 改名留痕 audit_log.detail;v13: 歌手用户微简介 singer_intros;v14: 演出详情问题反馈 performance_issues;v15: 演出评论 performance_comments;v16: 演出评论回复 parent_id/reply_to_name;v17: 读路径复合索引优化
 
 export async function ensureSchema(env) {
   try {
@@ -374,6 +388,33 @@ async function runSchemaBootstrap(env) {
      )`,
     `CREATE INDEX IF NOT EXISTS idx_singer_intros_lookup ON singer_intros(singer_id, status)`,
     `CREATE INDEX IF NOT EXISTS idx_singer_intros_review ON singer_intros(status, created_at)`,
+    // 演出详情问题反馈(v14):登录用户上报失效链接或自定义建议/问题反馈
+    `CREATE TABLE IF NOT EXISTS performance_issues (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       performance_id TEXT NOT NULL REFERENCES performances(id) ON DELETE CASCADE,
+       link_id INTEGER,
+       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+       issue_type TEXT NOT NULL CHECK(issue_type IN ('broken_link', 'other')),
+       comment TEXT DEFAULT '',
+       status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'resolved', 'dismissed')),
+       created_at TEXT NOT NULL DEFAULT (datetime('now')),
+       resolved_at TEXT,
+       resolved_by TEXT
+     )`,
+    `CREATE INDEX IF NOT EXISTS idx_issues_perf ON performance_issues(performance_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_issues_status ON performance_issues(status, created_at)`,
+    // 演出评论(v15/v16):先发后审 + 频控 + 本人/管理员软删除 + 二级回复
+    `CREATE TABLE IF NOT EXISTS performance_comments (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       performance_id TEXT NOT NULL REFERENCES performances(id) ON DELETE CASCADE,
+       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+       parent_id INTEGER,
+       reply_to_name TEXT DEFAULT '',
+       content TEXT NOT NULL,
+       is_deleted INTEGER NOT NULL DEFAULT 0,
+       created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     )`,
+    `CREATE INDEX IF NOT EXISTS idx_perf_comments_lookup ON performance_comments(performance_id, is_deleted, created_at DESC, id DESC)`,
   ]);
 
   // 老库补列(pragma 判断,幂等)
@@ -390,6 +431,19 @@ async function runSchemaBootstrap(env) {
   ]) {
     if (!have.has(name)) await env.DB.prepare(`ALTER TABLE performances ADD COLUMN ${name} ${def}`).run();
   }
+
+  // performance_comments 老库补列(v16: parent_id, reply_to_name)
+  const { results: ccols } = await env.DB.prepare('PRAGMA table_info(performance_comments)').all();
+  const cHave = new Set((ccols || []).map((c) => c.name));
+  if (!cHave.has('parent_id')) {
+    await env.DB.prepare('ALTER TABLE performance_comments ADD COLUMN parent_id INTEGER').run();
+  }
+  if (!cHave.has('reply_to_name')) {
+    await env.DB.prepare("ALTER TABLE performance_comments ADD COLUMN reply_to_name TEXT DEFAULT ''").run();
+  }
+  await env.DB.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_perf_comments_parent ON performance_comments(parent_id, is_deleted, created_at ASC, id ASC)'
+  ).run();
 
   // links 老库补列:整场视频标记(承载逐曲时间轴的链接;v5)
   const { results: lcols } = await env.DB.prepare('PRAGMA table_info(links)').all();
@@ -443,6 +497,9 @@ async function runSchemaBootstrap(env) {
 
   await batchSql(env, [
     `CREATE INDEX IF NOT EXISTS idx_perf_status ON performances(status)`,
+    `CREATE INDEX IF NOT EXISTS idx_perf_singer_status_del ON performances(singer, status, is_deleted)`,
+    `CREATE INDEX IF NOT EXISTS idx_perf_status_del_reviewed ON performances(status, is_deleted, reviewed_at DESC, created_at DESC)`,
+    `CREATE INDEX IF NOT EXISTS idx_perf_user_singer_del ON performances(user_id, singer, is_deleted)`,
     `CREATE INDEX IF NOT EXISTS idx_perf_user_status ON performances(user_id, status, created_at)`,
     `CREATE INDEX IF NOT EXISTS idx_perf_edit_target ON performances(edit_target_id)`,
     `CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
@@ -452,6 +509,8 @@ async function runSchemaBootstrap(env) {
     `CREATE INDEX IF NOT EXISTS idx_perf_tags_p ON performance_tags(performance_id)`,
     `CREATE INDEX IF NOT EXISTS idx_perf_tags_t ON performance_tags(tag_id)`,
     `CREATE INDEX IF NOT EXISTS idx_tracks_perf ON performance_tracks(performance_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_reactions_perf_type ON reactions(performance_id, type)`,
+    `CREATE INDEX IF NOT EXISTS idx_perf_credits_user ON performance_credits(user_id, performance_id)`,
     `CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at, id)`,
     `CREATE INDEX IF NOT EXISTS idx_pv_created ON page_views(created_at)`,
     `CREATE INDEX IF NOT EXISTS idx_pv_user_created ON page_views(user_id, created_at)`,
@@ -546,24 +605,45 @@ async function ensureSongCategory(env) {
   }
 }
 
-/** 附 tags 到演出数组(原地):每场 tags:[{ id, name, category_id, category_name }] */
+/** 内部 Symbol: attachTags 附带的歌曲规范名映射表(不参与 JSON.stringify 序列化),供 attachTracks 复用零二次扫表 */
+const SONG_CANON_SYM = Symbol('songCanon');
+
+/** 附 tags 到演出数组(原地):每场 tags:[{ id, name, category_id, category_name, singer_id }] */
 export async function attachTags(env, perfs) {
   if (!perfs.length) return;
   const ids = perfs.map((p) => p.id);
   const byId = new Map(perfs.map((p) => [p.id, p]));
   const CHUNK = 80;
-  for (let i = 0; i < ids.length; i += CHUNK) {
-    const chunk = ids.slice(i, i + CHUNK);
-    const { results: tagRows } = await env.DB.prepare(
-      `SELECT pt.performance_id, t.id, t.name, t.category_id, t.singer_id, c.name AS category_name
+  const chunks = [];
+  for (let i = 0; i < ids.length; i += CHUNK) chunks.push(ids.slice(i, i + CHUNK));
+  const pages = await Promise.all(chunks.map((chunk) =>
+    env.DB.prepare(
+      `SELECT pt.performance_id, t.id, t.name, t.aliases, t.category_id, t.singer_id, c.name AS category_name
        FROM performance_tags pt
        JOIN tags t ON t.id = pt.tag_id
        JOIN tag_categories c ON c.id = t.category_id
        WHERE pt.performance_id IN (${chunk.map(() => '?').join(',')})`
-    ).bind(...chunk).all();
-    for (const row of tagRows || []) {
+    ).bind(...chunk).all()
+  ));
+  for (const res of pages) {
+    for (const row of res.results || []) {
       const p = byId.get(row.performance_id);
-      if (p) p.tags.push({ id: row.id, name: row.name, category_id: row.category_id, category_name: row.category_name, singer_id: row.singer_id || '' });
+      if (!p) continue;
+      p.tags.push({
+        id: row.id,
+        name: row.name,
+        category_id: row.category_id,
+        category_name: row.category_name,
+        singer_id: row.singer_id || '',
+      });
+      if (row.category_name === SONG_CATEGORY) {
+        let m = p[SONG_CANON_SYM];
+        if (!m) { m = new Map(); p[SONG_CANON_SYM] = m; }
+        for (const n of [row.name].concat(splitAliases(row.aliases))) {
+          const k = tagKey(n);
+          if (k && !m.has(k)) m.set(k, row.name);
+        }
+      }
     }
   }
 }
@@ -603,17 +683,20 @@ export async function attachLinks(env, perfs) {
   const keyToLinks = new Map();
   const CHUNK = 80;
 
-  for (let i = 0; i < ids.length; i += CHUNK) {
-    const chunk = ids.slice(i, i + CHUNK);
-    const { results: linkRows } = await env.DB.prepare(
-      `SELECT performance_id, label, url, placeholder, is_full FROM links
+  const chunks = [];
+  for (let i = 0; i < ids.length; i += CHUNK) chunks.push(ids.slice(i, i + CHUNK));
+  const linkPages = await Promise.all(chunks.map((chunk) =>
+    env.DB.prepare(
+      `SELECT id, performance_id, label, url, placeholder, is_full FROM links
        WHERE performance_id IN (${chunk.map(() => '?').join(',')})`
-    ).bind(...chunk).all();
+    ).bind(...chunk).all()
+  ));
 
-    for (const row of linkRows || []) {
+  for (const res of linkPages) {
+    for (const row of res.results || []) {
       const p = byId.get(row.performance_id);
       if (!p) continue;
-      const link = { label: row.label, url: row.url, placeholder: !!row.placeholder, is_full: !!row.is_full, cover_url: null };
+      const link = { id: row.id, label: row.label, url: row.url, placeholder: !!row.placeholder, is_full: !!row.is_full, cover_url: null };
       p.links.push(link);
       if (row.placeholder) continue; // placeholder 种子行(无真实视频)不查 meta
       const parsed = parseVideo(row.url);
@@ -626,7 +709,7 @@ export async function attachLinks(env, perfs) {
   }
 
   if (!keyToLinks.size) return;
-  // 按 provider 分组批量查(主键 (provider,video_id) 可命中;量小,分批防超变量占位符)
+  // 按 provider 分组并发批量查
   const byProvider = new Map();
   for (const k of keyToLinks.keys()) {
     const i = k.indexOf(':');
@@ -634,17 +717,35 @@ export async function attachLinks(env, perfs) {
     if (!byProvider.has(prov)) byProvider.set(prov, []);
     byProvider.get(prov).push(vid);
   }
+  const metaTasks = [];
   for (const [prov, vids] of byProvider) {
     for (let i = 0; i < vids.length; i += CHUNK) {
       const chunk = vids.slice(i, i + CHUNK);
-      const { results: metaRows } = await env.DB.prepare(
-        `SELECT video_id, cover_url FROM video_meta
-         WHERE provider = ? AND video_id IN (${chunk.map(() => '?').join(',')})`
-      ).bind(prov, ...chunk).all();
-      for (const m of metaRows) {
-        const arr = keyToLinks.get(prov + ':' + m.video_id);
-        if (arr) for (const l of arr) l.cover_url = m.cover_url || null;
-      }
+      metaTasks.push(
+        env.DB.prepare(
+          `SELECT video_id, cover_url FROM video_meta
+           WHERE provider = ? AND video_id IN (${chunk.map(() => '?').join(',')})`
+        ).bind(prov, ...chunk).all().then((res) => ({ prov, rows: res.results || [] }))
+      );
+    }
+  }
+  const metaPages = await Promise.all(metaTasks);
+  for (const { prov, rows } of metaPages) {
+    for (const m of rows) {
+      const arr = keyToLinks.get(prov + ':' + m.video_id);
+      if (arr) for (const l of arr) l.cover_url = m.cover_url || null;
+    }
+  }
+}
+
+/** 用 attachTags 挂载的歌曲规范名映射表(SONG_CANON_SYM)原地归一 p.tracks[*].name(纯内存,0 次 D1 查询)。 */
+export function canonicalizeTracksFromTags(perfs) {
+  for (const p of perfs) {
+    const m = p && p[SONG_CANON_SYM];
+    if (!m || !p.tracks || !p.tracks.length) continue;
+    for (const tr of p.tracks) {
+      const canonName = m.get(tagKey(tr.name));
+      if (canonName) tr.name = canonName;
     }
   }
 }
@@ -653,51 +754,182 @@ export async function attachLinks(env, perfs) {
  *   name = 提交者所填歌名,按该场歌曲 tag(name + 别名,`tagKey` 归一)解析为规范名,
  *   未命中(歌仍在待审核等)保留原文 —— 让弹窗下拉与歌曲芯片/筛选同文案。
  *   part(v11)=分 P,缺省 1(老库加列后默认 1,读路径兼容)。
- *   自包含:内部自查歌曲 tag(带 aliases),不依赖 attachTags 先后。 */
-export async function attachTracks(env, perfs) {
+ *   读优化(v17):
+ *     1) 先查 performance_tracks;若本批无任何曲目行直接返回,0 次 performance_tags 扫描;
+ *     2) 当调用方并行跑了 attachTags 时传入 { deferCanonical: true },本函数完全不查 performance_tags,
+ *        待 Promise.all 完成后由 canonicalizeTracksFromTags(perfs) 纯内存归一(省去 ~129 万行/7d 重复扫表);
+ *     3) 独立调用(未传 deferCanonical)且演出缺少 SONG_CANON_SYM 时,仅对**实际有曲目的演出子集**补查歌曲 tag。 */
+export async function attachTracks(env, perfs, { deferCanonical = false } = {}) {
   if (!perfs.length) return;
   const ids = perfs.map((p) => p.id);
   const byId = new Map(perfs.map((p) => [p.id, p]));
   const CHUNK = 80;
 
-  // 歌曲规范名映射(perfId → tagKey(name|alias) → canonical name)
-  const canon = new Map();
-  for (let i = 0; i < ids.length; i += CHUNK) {
-    const chunk = ids.slice(i, i + CHUNK);
-    const { results: songRows } = await env.DB.prepare(
-      `SELECT pt.performance_id, t.name, t.aliases FROM performance_tags pt
-       JOIN tags t ON t.id = pt.tag_id
-       JOIN tag_categories c ON c.id = t.category_id
-       WHERE pt.performance_id IN (${chunk.map(() => '?').join(',')}) AND c.name = ?`
-    ).bind(...chunk, SONG_CATEGORY).all();
-    for (const r of songRows || []) {
-      let m = canon.get(r.performance_id);
-      if (!m) { m = new Map(); canon.set(r.performance_id, m); }
-      for (const n of [r.name].concat(splitAliases(r.aliases))) {
-        const k = tagKey(n);
-        if (k && !m.has(k)) m.set(k, r.name);
-      }
-    }
-  }
-
-  for (let i = 0; i < ids.length; i += CHUNK) {
-    const chunk = ids.slice(i, i + CHUNK);
-    const { results: rows } = await env.DB.prepare(
+  const chunks = [];
+  for (let i = 0; i < ids.length; i += CHUNK) chunks.push(ids.slice(i, i + CHUNK));
+  const trackPages = await Promise.all(chunks.map((chunk) =>
+    env.DB.prepare(
       `SELECT performance_id, position, name, seconds, part FROM performance_tracks
        WHERE performance_id IN (${chunk.map(() => '?').join(',')}) ORDER BY position ASC`
-    ).bind(...chunk).all();
-    for (const row of rows || []) {
+    ).bind(...chunk).all()
+  ));
+
+  const trackedIds = [];
+  const trackedSet = new Set();
+  for (const res of trackPages) {
+    for (const row of res.results || []) {
       const p = byId.get(row.performance_id);
       if (!p) continue;
-      const m = canon.get(p.id);
-      const name = (m && m.get(tagKey(row.name))) || row.name;
+      if (!trackedSet.has(p.id)) {
+        trackedSet.add(p.id);
+        trackedIds.push(p.id);
+      }
       (p.tracks = p.tracks || []).push({
         position: Number(row.position),
-        name,
+        name: row.name,
         seconds: row.seconds == null ? null : Number(row.seconds),
         part: row.part == null ? 1 : Number(row.part),
       });
     }
+  }
+
+  if (!trackedIds.length || deferCanonical) return;
+
+  // 独立调用回退:若部分有曲目的演出尚未经 attachTags 挂 SONG_CANON_SYM,仅对该子集查一次歌曲 tag
+  const missingCanonIds = trackedIds.filter((id) => !byId.get(id)[SONG_CANON_SYM]);
+  if (missingCanonIds.length) {
+    const mChunks = [];
+    for (let i = 0; i < missingCanonIds.length; i += CHUNK) mChunks.push(missingCanonIds.slice(i, i + CHUNK));
+    const songPages = await Promise.all(mChunks.map((chunk) =>
+      env.DB.prepare(
+        `SELECT pt.performance_id, t.name, t.aliases FROM performance_tags pt
+         JOIN tags t ON t.id = pt.tag_id
+         JOIN tag_categories c ON c.id = t.category_id
+         WHERE pt.performance_id IN (${chunk.map(() => '?').join(',')}) AND c.name = ?`
+      ).bind(...chunk, SONG_CATEGORY).all()
+    ));
+    for (const res of songPages) {
+      for (const r of res.results || []) {
+        const p = byId.get(r.performance_id);
+        if (!p) continue;
+        let m = p[SONG_CANON_SYM];
+        if (!m) { m = new Map(); p[SONG_CANON_SYM] = m; }
+        for (const n of [r.name].concat(splitAliases(r.aliases))) {
+          const k = tagKey(n);
+          if (k && !m.has(k)) m.set(k, r.name);
+        }
+      }
+    }
+  }
+  canonicalizeTracksFromTags(perfs);
+}
+
+/** 附贡献署名:作者(performances.user_id 解析 昵称/用户名,可空)+ 修订者(performance_credits,累计去重)。
+ *  优先读取用户设置的 display_name,无则回退 username。
+ *  读优化(v17):若调用方主查询已 LEFT JOIN users 预填 p.submitted_by,传 { hasAuthor: true } 跳过二次分片回查 performances。 */
+export async function attachCredits(env, perfs, { hasAuthor = false } = {}) {
+  if (!perfs.length) return;
+  const ids = perfs.map((p) => p.id);
+  const author = new Map();
+  const editors = new Map();
+  const CHUNK = 80;
+
+  const chunks = [];
+  for (let i = 0; i < ids.length; i += CHUNK) chunks.push(ids.slice(i, i + CHUNK));
+  const [authPages, credPages] = await Promise.all([
+    hasAuthor
+      ? Promise.resolve([])
+      : Promise.all(chunks.map((chunk) => {
+          const ph = chunk.map(() => '?').join(',');
+          return env.DB.prepare(
+            "SELECT p.id, COALESCE(NULLIF(u.display_name, ''), u.username) AS name " +
+            "FROM performances p LEFT JOIN users u ON u.id = p.user_id WHERE p.id IN (" + ph + ")"
+          ).bind(...chunk).all();
+        })),
+    Promise.all(chunks.map((chunk) => {
+      const ph = chunk.map(() => '?').join(',');
+      return env.DB.prepare(
+        "SELECT c.performance_id, COALESCE(NULLIF(u.display_name, ''), u.username) AS name " +
+        "FROM performance_credits c JOIN users u ON u.id = c.user_id " +
+        "WHERE c.performance_id IN (" + ph + ") ORDER BY c.created_at ASC, c.user_id ASC"
+      ).bind(...chunk).all();
+    })),
+  ]);
+  for (const res of authPages) {
+    for (const r of res.results || []) author.set(r.id, r.name);
+  }
+  for (const res of credPages) {
+    for (const r of res.results || []) {
+      if (!editors.has(r.performance_id)) editors.set(r.performance_id, []);
+      editors.get(r.performance_id).push(r.name);
+    }
+  }
+
+  for (const p of perfs) {
+    const au = hasAuthor ? (p.submitted_by || null) : (author.get(p.id) || null);
+    p.submitted_by = au;
+    p.editors = (editors.get(p.id) || []).filter((n) => n !== au);
+  }
+}
+
+/** 批量挂评论数 comment_count(performance_comments 未删计数) */
+export async function attachCommentCounts(env, perfs) {
+  if (!perfs.length) return;
+  const ids = perfs.map((p) => p.id);
+  const counts = new Map();
+  const CHUNK = 80;
+  const chunks = [];
+  for (let i = 0; i < ids.length; i += CHUNK) chunks.push(ids.slice(i, i + CHUNK));
+  const pages = await Promise.all(chunks.map((chunk) => {
+    const ph = chunk.map(() => '?').join(',');
+    return env.DB.prepare(
+      `SELECT performance_id, COUNT(*) AS n
+       FROM performance_comments
+       WHERE performance_id IN (${ph}) AND is_deleted = 0
+       GROUP BY performance_id`
+    ).bind(...chunk).all();
+  }));
+  for (const res of pages) {
+    for (const r of res.results || []) {
+      counts.set(r.performance_id, Number(r.n) || 0);
+    }
+  }
+  for (const p of perfs) {
+    p.comment_count = counts.get(p.id) || 0;
+  }
+}
+
+const EMPTY_REACTION_COUNTS = { goat: 0, skull: 0, heart: 0, thumbdown: 0, check: 0, cross: 0 };
+
+/** 批量挂公开 reaction_counts(命中 idx_reactions_perf_type 覆盖索引),随 /api/performances 公开快照缓存,
+ *  彻底消除歌手页首屏 11 个并发 /api/reactions?ids=... 请求风暴。 */
+export async function attachReactionCounts(env, perfs) {
+  if (!perfs.length) return;
+  const ids = perfs.map((p) => p.id);
+  const map = new Map();
+  const CHUNK = 80;
+  const chunks = [];
+  for (let i = 0; i < ids.length; i += CHUNK) chunks.push(ids.slice(i, i + CHUNK));
+  const pages = await Promise.all(chunks.map((chunk) => {
+    const ph = chunk.map(() => '?').join(',');
+    return env.DB.prepare(
+      `SELECT performance_id, type, COUNT(*) AS n
+       FROM reactions
+       WHERE performance_id IN (${ph})
+       GROUP BY performance_id, type`
+    ).bind(...chunk).all();
+  }));
+  for (const res of pages) {
+    for (const r of res.results || []) {
+      let obj = map.get(r.performance_id);
+      if (!obj) { obj = { ...EMPTY_REACTION_COUNTS }; map.set(r.performance_id, obj); }
+      if (Object.prototype.hasOwnProperty.call(obj, r.type)) {
+        obj[r.type] = Number(r.n) || 0;
+      }
+    }
+  }
+  for (const p of perfs) {
+    p.reaction_counts = map.get(p.id) || { ...EMPTY_REACTION_COUNTS };
   }
 }
 
@@ -737,6 +969,8 @@ export async function purgePerf(env, id) {
     await env.DB.prepare('DELETE FROM performance_credits WHERE performance_id = ?').bind(pid).run();
     // v9:用户收藏随行硬删(草稿 pid 无收藏,无害)
     await env.DB.prepare('DELETE FROM favorites WHERE performance_id = ?').bind(pid).run();
+    // v14:演出问题反馈随行硬删
+    await env.DB.prepare('DELETE FROM performance_issues WHERE performance_id = ?').bind(pid).run();
     await env.DB.prepare('DELETE FROM performances WHERE id = ?').bind(pid).run();
   }
 }

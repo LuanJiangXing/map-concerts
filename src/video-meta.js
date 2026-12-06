@@ -23,8 +23,8 @@
  *       占位/解析不出 video_id 的 URL → 不写 video_meta
  */
 
-import { json, HttpError, checkRateLimit, clientIP } from './db.js';
-import { providerOf, youtubeVideoId, biliVideoId, normalizeBilibiliUrl, parseVideo } from './video-id.js';
+import { json, HttpError, checkRateLimit, clientIP, getSessionUser, isAdminAuthed } from './db.js';
+import { isBilibiliUrl, providerOf, youtubeVideoId, biliVideoId, normalizeBilibiliUrl, parseVideo } from './video-id.js';
 
 const UA = 'davidtao-archive/1.0 (map-concerts.com)';
 // bilibili 对数据中心出口 WAF 较严:浏览器 UA + Referer 更贴近真实访问,降低 -412/403
@@ -73,6 +73,12 @@ function cleanBiliTitle(title) {
   return title.trim();
 }
 
+/** 仅允许 https:// 封面链接入库/返回，拒绝 http:/javascript:/data: 等 */
+function safeHttpsCover(url) {
+  const s = String(url || '').trim();
+  return /^https:\/\//i.test(s) ? s : '';
+}
+
 async function fetchYouTubeMeta(rawUrl) {
   const endpoint = 'https://www.youtube.com/oembed?url=' + encodeURIComponent(rawUrl) + '&format=json';
   const controller = new AbortController();
@@ -86,8 +92,8 @@ async function fetchYouTubeMeta(rawUrl) {
     // cover:优先 oembed thumbnail_url,缺则确定性构造(i.ytimg.com 图床大陆不可达 → 前端 onerror 灰占位仍可点)
     let cover = '';
     const th = data.thumbnail_url;
-    if (typeof th === 'string' && th) cover = th;
-    else if (video_id) cover = 'https://i.ytimg.com/vi/' + video_id + '/hqdefault.jpg';
+    if (typeof th === 'string' && th) cover = safeHttpsCover(th);
+    if (!cover && video_id) cover = 'https://i.ytimg.com/vi/' + video_id + '/hqdefault.jpg';
     return {
       video_id,
       title: String(data.title).trim(),
@@ -173,7 +179,7 @@ async function fetchBilibiliViewApi(bvid, debug) {
       if (!title) { if (debug) debug.viewApiCode = 'no-title'; return null; }
       let cover = '';
       const pic = data.data.pic;
-      if (typeof pic === 'string' && pic) cover = pic.replace(/^http:\/\//i, 'https://');
+      if (typeof pic === 'string' && pic) cover = safeHttpsCover(pic.replace(/^http:\/\//i, 'https://'));
       return { video_id: bvid, title, author_name: null, cover_url: cover };
     } catch (err) {
       if (debug) debug.viewApiErr = (err && err.message) || String(err);
@@ -191,18 +197,52 @@ async function fetchBilibiliViewApi(bvid, debug) {
   return null;
 }
 
-/** bilibili HTML <title> 回退通道(redirect follow,b23 短链在此解析出真实 BV)。无 cover,cover_url=''。
+/** bilibili HTML <title> 回退通道(手动跟随 redirect 最多 3 跳,每跳严格校验 bilibili https 白名单,防 SSRF)。无 cover,cover_url=''。
  *  浏览器 UA + Referer(海外出口直接抓 www 常 412,仍保留为 av/b23 解析 canonical BV 的通道)。 */
 async function fetchBilibiliHtml(rawUrl, debug) {
-  const target = normalizeBilibiliUrl(rawUrl);
+  let currentUrl = normalizeBilibiliUrl(rawUrl);
+  if (!isBilibiliUrl(currentUrl, { httpsOnly: true })) {
+    if (debug) debug.htmlReason = 'invalid-url';
+    return null;
+  }
   const headers = { 'User-Agent': BROWSER_UA, 'Referer': 'https://www.bilibili.com/' };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), BILI_TIMEOUT_MS);
   try {
-    const res = await fetch(target, { headers, redirect: 'follow', signal: controller.signal });
-    if (!res.ok) { if (debug) debug.htmlStatus = res.status; return null; }
-    // b23.tv 短链会 302 → canonical BV 页;redirect 后 res.url 含真实 BV,优先从它取
-    const finalUrl = res.url || target;
+    let res = null;
+    const MAX_HOPS = 3;
+    for (let hop = 0; hop <= MAX_HOPS; hop++) {
+      res = await fetch(currentUrl, { headers, redirect: 'manual', signal: controller.signal });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        try { if (res.body) await res.body.cancel(); } catch (e) { /* ignore */ }
+        if (!loc || hop === MAX_HOPS) {
+          if (debug) debug.htmlReason = loc ? 'too-many-redirects' : 'missing-location';
+          return null;
+        }
+        let nextUrl;
+        try {
+          nextUrl = new URL(loc, currentUrl).toString();
+        } catch (e) {
+          if (debug) debug.htmlReason = 'invalid-redirect';
+          return null;
+        }
+        if (!isBilibiliUrl(nextUrl, { httpsOnly: true })) {
+          if (debug) debug.htmlReason = 'disallowed-redirect';
+          return null;
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+      break;
+    }
+    if (!res || !res.ok) { if (debug) debug.htmlStatus = res ? res.status : 0; return null; }
+    // b23.tv 短链会 302 → canonical BV 页;最终落地 URL 再次严格校验 bilibili 白名单
+    const finalUrl = currentUrl;
+    if (!isBilibiliUrl(finalUrl, { httpsOnly: true })) {
+      if (debug) debug.htmlReason = 'disallowed-final-url';
+      return null;
+    }
     const html = await readUpTo(res, MAX_READ_BYTES);
     const title = cleanBiliTitle(extractHtmlTitle(html));
     if (!title) { if (debug) debug.htmlReason = 'no-title'; return null; }
@@ -242,6 +282,7 @@ async function fetchBilibiliMeta(rawUrl, debug) {
  *  cover 取不到('')时保留旧值 —— 封面是稳定属性,避免一次回退通道清掉此前已入库的好封面。 */
 async function upsertVideoMeta(env, provider, videoId, title, coverUrl) {
   if (!provider || !videoId) return;
+  const safeCover = safeHttpsCover(coverUrl);
   try {
     await env.DB.prepare(
       `INSERT INTO video_meta (provider, video_id, title, cover_url, updated_at)
@@ -250,7 +291,7 @@ async function upsertVideoMeta(env, provider, videoId, title, coverUrl) {
          title = excluded.title,
          cover_url = CASE WHEN excluded.cover_url = '' THEN video_meta.cover_url ELSE excluded.cover_url END,
          updated_at = excluded.updated_at`
-    ).bind(provider, videoId, title || '', coverUrl || '').run();
+    ).bind(provider, videoId, title || '', safeCover).run();
   } catch (err) {
     // 写穿失败不影响主响应(限流/网络等边缘情况;下一轮命中会再补写)
     console.error('upsertVideoMeta failed:', err && err.message || err);
@@ -274,8 +315,14 @@ export async function handleVideoMeta(request, env, url) {
 
   await checkRateLimit(env, clientIP(request), 'video_meta', 60, 20);
 
-  // ?debug=1 → 失败时把诊断原因(HTTP status / code / err)带出,便于定位 CF→bilibili 上游问题;不影响正常契约
-  const wantDebug = url.searchParams.get('debug') === '1';
+  // ?debug=1 → 仅已解锁管理员可返回诊断原因(HTTP status / code / err)，普通用户不暴露内部信息
+  let wantDebug = false;
+  if (url.searchParams.get('debug') === '1') {
+    const user = await getSessionUser(request, env);
+    if (user && user.role === 'admin' && (await isAdminAuthed(request, env, user.id))) {
+      wantDebug = true;
+    }
+  }
   const debug = wantDebug ? {} : null;
 
   // v10-video_meta 查库兜底(2026-09-09):两平台都先按读路径同源键派生(parseVideo,av 小写)查
@@ -323,6 +370,9 @@ export async function handleMissingVideoMeta(request, env, url) {
     return json({ error: 'method not allowed' }, 405);
   }
 
+  await checkRateLimit(env, 'vm-missing:' + clientIP(request), 'vm_missing', 60, 10);
+  const cacheHeaders = { 'cache-control': 'public, max-age=30' };
+
   const q = url.searchParams;
   const singer = q.get('singer');
   const recentStr = q.get('recent');
@@ -358,7 +408,7 @@ export async function handleMissingVideoMeta(request, env, url) {
         covered_bv: 0,
         missing_count: 0,
         missing: []
-      });
+      }, 200, cacheHeaders);
     }
 
     const perfIds = recentPerfs.map((p) => p.id);
@@ -470,5 +520,5 @@ export async function handleMissingVideoMeta(request, env, url) {
     covered_bv: coveredBvs.size,
     missing_count: missing.length,
     missing
-  });
+  }, 200, cacheHeaders);
 }

@@ -15,13 +15,69 @@
 (function () {
   'use strict';
 
+  var CACHE_FRESH_MS = 60 * 1000;
   var prefetchedSingers = {};
+  function currentCachedUid() {
+    var u = (window.Auth && typeof Auth.cachedUser === 'function') ? Auth.cachedUser() : null;
+    return (u && u.id) ? String(u.id) : '';
+  }
+  function isSessionFresh(tsKey) {
+    try {
+      var ts = Number(sessionStorage.getItem(tsKey) || 0);
+      return ts > 0 && (Date.now() - ts) < CACHE_FRESH_MS;
+    } catch (e) {
+      return false;
+    }
+  }
+  /** 悬停/聚焦单歌手时按需预取并落 sessionStorage(含时间戳与 uid),跳转歌手页 0ms 秒开且不二次回源 */
   function prefetchSinger(id) {
     if (!id || prefetchedSingers[id]) return;
     prefetchedSingers[id] = true;
-    fetch('/api/performances?singer=' + encodeURIComponent(id)).catch(function () {});
-    fetch('/api/tags?singer=' + encodeURIComponent(id)).catch(function () {});
-    fetch('/api/singer-intros?singer=' + encodeURIComponent(id)).catch(function () {});
+    var uid = currentCachedUid();
+    var perfKey = 'perf_cache_v1_' + id;
+    var perfTsKey = 'perf_cache_ts_v1_' + id;
+    var perfUidKey = 'perf_cache_uid_v1_' + id;
+    var tagsKey = 'tags_cache_v1_' + id;
+    var tagsTsKey = 'tags_cache_ts_v1_' + id;
+
+    var perfFresh = false;
+    try {
+      perfFresh = isSessionFresh(perfTsKey) &&
+        (sessionStorage.getItem(perfUidKey) || '') === uid &&
+        !!sessionStorage.getItem(perfKey);
+    } catch (e) {}
+    if (!perfFresh) {
+      fetch('/api/performances?singer=' + encodeURIComponent(id))
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+          if (Array.isArray(data)) {
+            try {
+              sessionStorage.setItem(perfKey, JSON.stringify(data));
+              sessionStorage.setItem(perfTsKey, String(Date.now()));
+              sessionStorage.setItem(perfUidKey, uid);
+            } catch (e) {}
+          }
+        })
+        .catch(function () {});
+    }
+
+    var tagsFresh = false;
+    try {
+      tagsFresh = isSessionFresh(tagsTsKey) && !!sessionStorage.getItem(tagsKey);
+    } catch (e) {}
+    if (!tagsFresh) {
+      fetch('/api/tags?singer=' + encodeURIComponent(id))
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+          if (data && Array.isArray(data.categories)) {
+            try {
+              sessionStorage.setItem(tagsKey, JSON.stringify(data));
+              sessionStorage.setItem(tagsTsKey, String(Date.now()));
+            } catch (e) {}
+          }
+        })
+        .catch(function () {});
+    }
   }
 
   // 本页有 reveal 主脚本:门控归这里管,由 /js/boot.js 读取(见该文件注释)
@@ -49,6 +105,7 @@
     img.src = avatarSrc(s.portrait);
     img.alt = name;
     img.loading = eager ? 'eager' : 'lazy';
+    if (eager) img.fetchPriority = 'high';
     img.decoding = 'async';
     img.addEventListener('error', function () {
       if (img.parentNode) img.parentNode.replaceChild(avatarFallback(className, name), img);
@@ -97,20 +154,40 @@
      *  落地页刻度会「变长一年」。故首页额外取一次 /api/tags?singer={头版歌手},拿同一份目录。
      *  **场次计数仍来自 /api/performances**,这次请求只用来定轴的范围。
      *  失败 / 非 200 / 无该类别 → 返回 [] 优雅降级(退回按演出年份取轴),不拖垮首页其余渲染。 */
+    function extractTagYears(catalog) {
+      var cats = (catalog && catalog.categories) || [];
+      var years = [];
+      cats.forEach(function (c) {
+        if (c.name !== '年份') return;
+        (c.tags || []).forEach(function (t) {
+          var n = Number(t.name);
+          if (n >= 1900 && n <= 2100) years.push(n);
+        });
+      });
+      return years;
+    }
+
     function fetchYearTagYears(singerId) {
+      var tagsKey = 'tags_cache_v1_' + singerId;
+      var tagsTsKey = 'tags_cache_ts_v1_' + singerId;
+      try {
+        if (isSessionFresh(tagsTsKey)) {
+          var cached = JSON.parse(sessionStorage.getItem(tagsKey) || 'null');
+          if (cached && Array.isArray(cached.categories)) {
+            return Promise.resolve(extractTagYears(cached));
+          }
+        }
+      } catch (e) {}
       return fetch('/api/tags?singer=' + encodeURIComponent(singerId))
         .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
         .then(function (catalog) {
-          var cats = (catalog && catalog.categories) || [];
-          var years = [];
-          cats.forEach(function (c) {
-            if (c.name !== '年份') return;
-            (c.tags || []).forEach(function (t) {
-              var n = Number(t.name);
-              if (n >= 1900 && n <= 2100) years.push(n);
-            });
-          });
-          return years;
+          if (catalog && Array.isArray(catalog.categories)) {
+            try {
+              sessionStorage.setItem(tagsKey, JSON.stringify(catalog));
+              sessionStorage.setItem(tagsTsKey, String(Date.now()));
+            } catch (e) {}
+          }
+          return extractTagYears(catalog);
         })
         .catch(function () { return []; });
     }
@@ -271,19 +348,17 @@
             AppDialog.prompt({
               title: '为 ' + singer.name_zh + ' 补充一句话简介',
               message: '请输入简短评价或标签（不超过 10 个字，每人限 1 条）：',
-              placeholder: '如：华语 R&B 教父',
-              confirmText: '提交审核'
+              placeholder: '不超过 10 个字',
+              confirmText: '提交审核',
+              validate: function (val) {
+                var t = String(val || '').trim();
+                if (!t) return '简介内容不能为空';
+                if (t.length > 10) return '简介最多 10 个字，当前 ' + t.length + ' 字';
+              }
             }).then(function (val) {
               if (val === null) return;
               var trimmed = String(val).trim();
-              if (!trimmed) {
-                AppDialog.toast('简介内容不能为空', { type: 'warning' });
-                return;
-              }
-              if (trimmed.length > 10) {
-                AppDialog.toast('简介最多 10 个字，当前 ' + trimmed.length + ' 字', { type: 'error' });
-                return;
-              }
+              if (!trimmed || trimmed.length > 10) return;
               Auth.request('POST', '/api/singer-intros', { singer_id: singer.id, content: trimmed })
                 .then(function (res) {
                   if (res.ok) {
@@ -321,6 +396,7 @@
       nameLink.href = '/singer/' + encodeURIComponent(s.id);
       nameLink.textContent = s.name_zh || s.name_en || s.id;
       nameLink.addEventListener('pointerenter', function () { prefetchSinger(s.id); }, { once: true });
+      nameLink.addEventListener('focus', function () { prefetchSinger(s.id); }, { once: true });
       name.appendChild(nameLink);
       head.appendChild(name);
 
@@ -370,6 +446,7 @@
       nameLink.className = 'directory__row-name';
       nameLink.href = '/singer/' + encodeURIComponent(s.id);
       nameLink.addEventListener('pointerenter', function () { prefetchSinger(s.id); }, { once: true });
+      nameLink.addEventListener('focus', function () { prefetchSinger(s.id); }, { once: true });
 
       var zh = document.createElement('span');
       zh.className = 'directory__row-zh';
@@ -431,7 +508,23 @@
       req.setAttribute('aria-label', '请求新增歌手');
       req.textContent = '请求新增歌手';
       req.addEventListener('click', function () {
-        if (window.SingerRequest) SingerRequest.open();
+        if (window.SingerRequest) {
+          SingerRequest.open({
+            onSuccess: function (data) {
+              if (data && data.status === 'approved') {
+                var msg = data.active === 0
+                  ? '歌手已直接创建（当前为停用/筹备状态，可在审核页上线）'
+                  : '歌手已直接创建并上线';
+                if (window.AppDialog) AppDialog.toast(msg, { type: 'success', duration: 2500 });
+                if (data.active !== 0) {
+                  setTimeout(function () { location.reload(); }, 600);
+                }
+              } else if (window.AppDialog) {
+                AppDialog.toast('请求已提交，审核通过后即收录', { type: 'success', duration: 3500 });
+              }
+            }
+          });
+        }
       });
       return req;
     }
@@ -534,8 +627,13 @@
           el.innerHTML = (window.Avatars && Avatars.svg) ? Avatars.svg(info.key) : '';
         }
         var count = c.count || 0;
-        el.title = c.name + ': 贡献 ' + count + ' 场';
-        el.setAttribute('aria-label', c.name + '，贡献 ' + count + ' 场');
+        var subCnt = c.submit_count || 0;
+        var editCnt = c.edit_count || 0;
+        var detailStr = (subCnt && editCnt)
+          ? ' (首发 ' + subCnt + ' · 修订 ' + editCnt + ')'
+          : (subCnt ? ' (首发 ' + subCnt + ')' : (editCnt ? ' (修订 ' + editCnt + ')' : ''));
+        el.title = c.name + ': 贡献 ' + count + ' 场' + detailStr;
+        el.setAttribute('aria-label', c.name + '，贡献 ' + count + ' 场' + detailStr);
         contribsEl.appendChild(el);
       });
       contribsEl.removeAttribute('role');
@@ -544,17 +642,505 @@
       heroStats.hidden = false;
     }
 
-    // 并行拉取贡献者数据 (用于 Hero 统计栏与底部星图)
+    /** 首页「那年今日」历史现场回顾 (Today in History) —— 同帧就绪，与主内容同时出现 */
+    function mountTodayInHistory(singers, initialData, todayMeta) {
+      var banner = document.getElementById('today-banner');
+      var bannerText = document.getElementById('today-banner-text');
+      var modal = document.getElementById('today-modal');
+      var modalBackdrop = document.getElementById('today-modal-backdrop');
+      var modalClose = document.getElementById('today-modal-close');
+      var modalDate = document.getElementById('today-modal-date');
+      var modalList = document.getElementById('today-modal-list');
+
+      if (!modal || !banner) return null;
+
+      var singerMap = {};
+      (singers || []).forEach(function (s) { singerMap[s.id] = s; });
+
+      var todayKey = todayMeta.todayKey;
+      var todayDateText = todayMeta.todayDateText;
+      var isPreview = todayMeta.isPreview;
+
+      function openModal() {
+        modal.hidden = false;
+        document.body.style.overflow = 'hidden';
+        var dlg = modal.querySelector('.today-modal__dialog');
+        if (dlg) {
+          if (!dlg.hasAttribute('tabindex')) dlg.setAttribute('tabindex', '-1');
+          dlg.focus({ preventScroll: true });
+        }
+      }
+
+      function closeModal() {
+        modal.hidden = true;
+        document.body.style.overflow = '';
+      }
+
+      banner.addEventListener('click', openModal);
+      banner.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openModal();
+        }
+      });
+
+      if (modalClose) modalClose.addEventListener('click', closeModal);
+      if (modalBackdrop) modalBackdrop.addEventListener('click', closeModal);
+
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && !modal.hidden) {
+          closeModal();
+        }
+      });
+
+      var rendered = false;
+
+      function render(data) {
+        var items = (data && Array.isArray(data.items)) ? data.items : [];
+        if (!items.length) {
+          banner.hidden = true;
+          return;
+        }
+
+        // 1. 渲染弹窗内容
+        var isFallback = !!data.is_fallback;
+        if (modalDate) {
+          modalDate.textContent = isFallback ? '近期现场回顾' : todayDateText;
+        }
+        if (modalList) {
+          modalList.innerHTML = '';
+          items.forEach(function (item) {
+            var card = document.createElement('a');
+            card.className = 'today-card';
+            var sId = item.singer || 'david-tao';
+            card.href = '/singer/' + encodeURIComponent(sId) + '?perf=' + encodeURIComponent(item.id);
+
+            var head = document.createElement('div');
+            head.className = 'today-card__head';
+
+            var singerWrap = document.createElement('div');
+            singerWrap.className = 'today-card__singer';
+
+            var sObj = singerMap[sId] || { id: sId, name_zh: item.singer_name || sId, portrait: item.singer_portrait };
+            var avatar = buildAvatar(sObj, 'today-card__avatar');
+            singerWrap.appendChild(avatar);
+
+            var sName = document.createElement('span');
+            sName.className = 'today-card__singer-name';
+            sName.textContent = item.singer_name || sObj.name_zh || sId;
+            singerWrap.appendChild(sName);
+
+            head.appendChild(singerWrap);
+
+            var badge = document.createElement('span');
+            badge.className = 'today-card__anniversary';
+            badge.textContent = item.anniversary + ' 周年';
+            head.appendChild(badge);
+
+            card.appendChild(head);
+
+            var title = document.createElement('div');
+            title.className = 'today-card__title';
+            title.textContent = item.title || '现场演出';
+            card.appendChild(title);
+
+            var meta = document.createElement('div');
+            meta.className = 'today-card__meta';
+
+            if (isFallback && item.date_display) {
+              var daySpan = document.createElement('span');
+              daySpan.className = 'today-card__day';
+              daySpan.textContent = item.date_display + (item.relative_day ? ' (' + item.relative_day + ')' : '');
+              meta.appendChild(daySpan);
+
+              var dot0 = document.createElement('span');
+              dot0.className = 'today-card__dot';
+              dot0.textContent = '·';
+              meta.appendChild(dot0);
+            }
+
+            var yearSpan = document.createElement('span');
+            yearSpan.className = 'today-card__year';
+            yearSpan.textContent = item.year + '年';
+            meta.appendChild(yearSpan);
+
+            if (item.city) {
+              var dot1 = document.createElement('span');
+              dot1.className = 'today-card__dot';
+              dot1.textContent = '·';
+              meta.appendChild(dot1);
+
+              var citySpan = document.createElement('span');
+              citySpan.className = 'today-card__city';
+              citySpan.textContent = item.city;
+              meta.appendChild(citySpan);
+            }
+
+            if (item.venue) {
+              var dot2 = document.createElement('span');
+              dot2.className = 'today-card__dot';
+              dot2.textContent = '·';
+              meta.appendChild(dot2);
+
+              var venueSpan = document.createElement('span');
+              venueSpan.className = 'today-card__venue';
+              venueSpan.textContent = item.venue;
+              meta.appendChild(venueSpan);
+            }
+
+            card.appendChild(meta);
+
+            modalList.appendChild(card);
+          });
+        }
+
+        // 2. 渲染常驻条内容并解除隐藏
+        if (bannerText) {
+          if (isFallback) {
+            bannerText.innerHTML = '近期回顾 · 大前天至昨天共 <strong>' + items.length + '</strong> 场历史现场';
+          } else {
+            bannerText.innerHTML = todayDateText + ' · 共 <strong>' + items.length + '</strong> 场经典现场回顾';
+          }
+        }
+        banner.hidden = false;
+
+        // 3. 当天首次访问判断 (localStorage, 预览模式强制弹窗，同帧弹出绝不延迟)
+        if (!rendered) {
+          rendered = true;
+          var STORAGE_KEY = 'today_in_history_seen_date';
+          var lastSeenDate = null;
+          try {
+            lastSeenDate = localStorage.getItem(STORAGE_KEY);
+          } catch (e) {}
+
+          if (isPreview || lastSeenDate !== todayKey) {
+            if (!isPreview) {
+              try {
+                localStorage.setItem(STORAGE_KEY, todayKey);
+              } catch (e) {}
+            }
+            openModal();
+          }
+        }
+      }
+
+      if (initialData) {
+        render(initialData);
+      }
+
+      return {
+        update: function (newData) {
+          render(newData);
+        }
+      };
+    }
+
+    /** 首页最新收录更新时间轴 (Recent Updates) */
+    function initRecentUpdates(singers, initialItems) {
+      var section = document.getElementById('recent-updates');
+      if (!section) return;
+      var listEl = document.getElementById('recent-list');
+      var loadingEl = document.getElementById('recent-loading');
+      var emptyEl = document.getElementById('recent-empty');
+      var gateEl = document.getElementById('recent-gate');
+      var noteEl = document.getElementById('recent-note');
+      var noteText = document.getElementById('recent-note-text');
+      var noteLink = document.getElementById('recent-note-link');
+      var btnAll = document.getElementById('recent-filter-all');
+      var btnMine = document.getElementById('recent-filter-mine');
+
+      var singerMap = {};
+      (singers || []).forEach(function (s) { singerMap[s.id] = s; });
+
+      var allItems = Array.isArray(initialItems) ? initialItems : [];
+      var mineItems = null; // 缓存我的收录数据
+      var minePromise = null;
+      var currentMode = 'all';
+
+      // 按需预取「我的收录」: 仅当用户悬停/聚焦/点击「我的收录」Tab 时触发,不再于首页首屏盲目打 D1
+      function prefetchMine() {
+        if (minePromise || mineItems !== null) return minePromise || Promise.resolve(mineItems);
+        minePromise = fetch('/api/performances?order=approved&limit=5&mine=1')
+          .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+          .then(function (data) {
+            mineItems = Array.isArray(data) ? data : [];
+            return mineItems;
+          })
+          .catch(function () {
+            mineItems = [];
+            return [];
+          });
+        return minePromise;
+      }
+
+      function showNote(text, linkText) {
+        if (noteText) noteText.textContent = text;
+        if (noteLink && linkText) noteLink.textContent = linkText;
+        if (noteEl) noteEl.hidden = false;
+      }
+
+      function render(user, items) {
+        var isMine = (currentMode === 'mine');
+        if (emptyEl) emptyEl.hidden = true;
+        if (noteEl) noteEl.hidden = true;
+        if (gateEl) gateEl.hidden = !(isMine && !user);
+        if (listEl) listEl.innerHTML = '';
+
+        if (isMine && !user) return; // 未登录展示 gate
+
+        var source = items || [];
+        if (!source.length) {
+          if (!isMine) {
+            if (emptyEl) emptyEl.hidden = false;
+          } else {
+            showNote('暂无您提交且已审核通过的演出记录。', '前往提交演出 →');
+          }
+          return;
+        }
+
+        source.forEach(function (p, idx) {
+          var step = document.createElement('div');
+          step.className = 'recent-timeline__step';
+
+          // 1. 轨道与节点 (首节点呼吸信标)
+          var track = document.createElement('div');
+          track.className = 'recent-timeline__track';
+
+          var node = document.createElement('div');
+          node.className = 'recent-timeline__node' + (idx === 0 ? ' recent-timeline__node--beacon' : '');
+          if (idx === 0) {
+            var ping = document.createElement('span');
+            ping.className = 'recent-timeline__ping';
+            ping.setAttribute('aria-hidden', 'true');
+            node.appendChild(ping);
+          }
+          track.appendChild(node);
+
+          if (idx < source.length - 1) {
+            var line = document.createElement('div');
+            line.className = 'recent-timeline__line';
+            track.appendChild(line);
+          }
+          step.appendChild(track);
+
+          // 2. 微型卡片
+          var card = document.createElement('a');
+          card.className = 'recent-timeline__card';
+          var singerId = p.singer || 'david-tao';
+          card.href = '/singer/' + encodeURIComponent(singerId) + '?perf=' + encodeURIComponent(p.id);
+
+          // 卡片头部: 歌手头像/姓名 + 城市徽标 (不显示提交日期)
+          var head = document.createElement('div');
+          head.className = 'recent-timeline__card-head';
+
+          var singerMeta = document.createElement('div');
+          singerMeta.className = 'recent-timeline__singer-meta';
+
+          var sObj = singerMap[singerId] || { id: singerId, name_zh: singerId };
+          var avatar = buildAvatar(sObj, 'recent-timeline__avatar');
+          singerMeta.appendChild(avatar);
+
+          var sName = document.createElement('span');
+          sName.className = 'recent-timeline__singer-name';
+          sName.textContent = sObj.name_zh || sObj.name_en || singerId;
+          singerMeta.appendChild(sName);
+
+          if (p.city) {
+            var cityBadge = document.createElement('span');
+            cityBadge.className = 'recent-timeline__city-badge';
+            cityBadge.textContent = p.city;
+            singerMeta.appendChild(cityBadge);
+          }
+          head.appendChild(singerMeta);
+          card.appendChild(head);
+
+          // 卡片主体: 演出标题 + 类型药丸
+          var body = document.createElement('div');
+          body.className = 'recent-timeline__card-body';
+
+          var title = document.createElement('div');
+          title.className = 'recent-timeline__title';
+          title.textContent = p.title || '演出纪录';
+          body.appendChild(title);
+
+          var typePill = document.createElement('span');
+          typePill.className = 'recent-timeline__type-pill';
+          typePill.textContent = p.type || '演出';
+          body.appendChild(typePill);
+          card.appendChild(body);
+
+          // 卡片底部: 贡献者署名
+          if (p.submitted_by) {
+            var foot = document.createElement('div');
+            foot.className = 'recent-timeline__card-foot';
+
+            var byEl = document.createElement('span');
+            byEl.className = 'recent-timeline__by';
+            byEl.textContent = '贡献者: ';
+            var strong = document.createElement('strong');
+            strong.textContent = p.submitted_by;
+            byEl.appendChild(strong);
+            foot.appendChild(byEl);
+            card.appendChild(foot);
+          }
+
+          step.appendChild(card);
+          listEl.appendChild(step);
+        });
+      }
+
+      function setMode(mode) {
+        currentMode = mode;
+        if (btnAll) {
+          btnAll.classList.toggle('is-active', mode === 'all');
+          btnAll.setAttribute('aria-selected', mode === 'all' ? 'true' : 'false');
+        }
+        if (btnMine) {
+          btnMine.classList.toggle('is-active', mode === 'mine');
+          btnMine.setAttribute('aria-selected', mode === 'mine' ? 'true' : 'false');
+        }
+
+        if (mode === 'mine') {
+          var user = (window.Auth && typeof Auth.cachedUser === 'function') ? Auth.cachedUser() : null;
+          if (!user) {
+            // 未登录: 瞬间展示登录引导(0ms)
+            render(null, []);
+            return;
+          }
+          if (mineItems !== null) {
+            // 已预取完成或已加载: 瞬间渲染(0ms)
+            render(user, mineItems);
+            return;
+          }
+          // 极少数情况(预取尚在微秒/毫秒级飞行中): 显示 loading，Promise 完成瞬间渲染
+          if (loadingEl) loadingEl.hidden = false;
+          if (listEl) listEl.innerHTML = '';
+          if (emptyEl) emptyEl.hidden = true;
+          if (gateEl) gateEl.hidden = true;
+          if (noteEl) noteEl.hidden = true;
+
+          prefetchMine().then(function (items) {
+            if (currentMode === 'mine') {
+              render(user, items);
+            }
+          });
+        } else {
+          var user = (window.Auth && typeof Auth.cachedUser === 'function') ? Auth.cachedUser() : null;
+          render(user, allItems);
+        }
+      }
+
+      function updateAll(items) {
+        allItems = Array.isArray(items) ? items : [];
+        if (allItems.length) {
+          section.removeAttribute('hidden');
+          if (currentMode === 'all') {
+            var user = (window.Auth && typeof Auth.cachedUser === 'function') ? Auth.cachedUser() : null;
+            render(user, allItems);
+          }
+        }
+      }
+
+      if (btnAll) btnAll.addEventListener('click', function () { setMode('all'); });
+      if (btnMine) {
+        var warmMine = function () {
+          var u = (window.Auth && typeof Auth.cachedUser === 'function') ? Auth.cachedUser() : null;
+          if (u) prefetchMine();
+        };
+        btnMine.addEventListener('pointerenter', warmMine, { once: true });
+        btnMine.addEventListener('focus', warmMine, { once: true });
+        btnMine.addEventListener('click', function () { setMode('mine'); });
+      }
+
+      // 数据在首页并行加载中已就绪，直接挂载显示
+      if (loadingEl) loadingEl.hidden = true;
+      if (allItems.length) {
+        section.removeAttribute('hidden');
+        var initUser = (window.Auth && typeof Auth.cachedUser === 'function') ? Auth.cachedUser() : null;
+        render(initUser, allItems);
+      } else {
+        section.hidden = true;
+      }
+
+      return {
+        updateAll: updateAll
+      };
+    }
+
+    // 并行拉取首页数据:
+    // 1. 歌手列表 (用于头版 + 目录，边缘缓存响应 ~10-20ms)
+    // 2. 最新收录演出 (专线超轻单 SQL 执行仅 0.4ms)
+    // 3. 贡献者数据 (用于 Hero 统计栏)
+    var singersPromise = fetch('/api/singers')
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .catch(function () { return []; });
+
+    var recentPromise = fetch('/api/performances?order=approved&limit=5')
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function (data) {
+        var arr = Array.isArray(data) ? data : [];
+        try { sessionStorage.setItem('recent_updates_5', JSON.stringify(arr)); } catch (e) {}
+        return arr;
+      })
+      .catch(function () { return []; });
+
     var contribPromise = fetch('/api/contributors')
       .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
       .catch(function () { return { total_performances: 0, contributors: [] }; });
 
-    // 优化:首页仅需拉取 /api/singers(内含聚合的 year_counts),彻底免去全量 120KB+ /api/performances
-    fetch('/api/singers').then(function (r) {
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.json();
-    }).then(function (singers) {
-      singers = singers || [];
+    // 兼顾「不要明显变慢」与「一并出来」:
+    // 1) 若 sessionStorage 有缓存(回访者)，0ms 立即就绪；
+    // 2) 若无缓存(首访者)，后端单 SQL 执行仅 0.4ms，配合 250ms 超时兜底，确保绝不卡死头版与目录展现。
+    var cachedRecent = null;
+    try { cachedRecent = JSON.parse(sessionStorage.getItem('recent_updates_5') || 'null'); } catch (e) {}
+
+    var recentFastPromise = (Array.isArray(cachedRecent) && cachedRecent.length)
+      ? Promise.resolve(cachedRecent)
+      : Promise.race([
+          recentPromise,
+          new Promise(function (resolve) { setTimeout(function () { resolve([]); }, 250); })
+        ]);
+
+    // 那年今日 (Today in History) 并行预取与同帧门控
+    var now = new Date();
+    var m = now.getMonth() + 1;
+    var d = now.getDate();
+    var y = now.getFullYear();
+    var sp = new URLSearchParams(location.search);
+    var paramDate = sp.get('date') || sp.get('today');
+    var isPreview = false;
+    if (paramDate && /^\d{1,2}[-./]\d{1,2}$/.test(paramDate)) {
+      var parts = paramDate.split(/[-./]/);
+      m = parseInt(parts[0], 10);
+      d = parseInt(parts[1], 10);
+      isPreview = true;
+    }
+    var todayKey = y + '-' + String(m).padStart(2, '0') + '-' + String(d).padStart(2, '0');
+    var todayDateText = m + '月' + d + '日';
+    var todayMeta = { m: m, d: d, y: y, todayKey: todayKey, todayDateText: todayDateText, isPreview: isPreview };
+
+    var cachedToday = null;
+    try { cachedToday = JSON.parse(sessionStorage.getItem('today_history_home_' + todayKey) || 'null'); } catch (e) {}
+
+    var todayPromise = fetch('/api/today-in-history?month=' + m + '&day=' + d)
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function (data) {
+        try { sessionStorage.setItem('today_history_home_' + todayKey, JSON.stringify(data)); } catch (e) {}
+        return data;
+      })
+      .catch(function () { return null; });
+
+    var todayFastPromise = (cachedToday && cachedToday.items)
+      ? Promise.resolve(cachedToday)
+      : Promise.race([
+          todayPromise,
+          new Promise(function (resolve) { setTimeout(function () { resolve(null); }, 250); })
+        ]);
+
+    Promise.all([singersPromise, recentFastPromise, todayFastPromise]).then(function (results) {
+      var singers = results[0] || [];
+      var recentItems = results[1] || [];
+      var todayData = results[2] || null;
 
       // 绑定 Live Counter (星图暂隐藏)
       contribPromise.then(function (cData) {
@@ -563,6 +1149,25 @@
         if (constSec) {
           constSec.hidden = true;
           constSec.style.display = 'none';
+        }
+      });
+
+      // 同步初始化 Recent Updates 时间轴
+      var ruController = initRecentUpdates(singers, recentItems);
+
+      // 同步装载首页「那年今日」演出回顾（同帧就绪，与头版目录同时出现）
+      var todayController = mountTodayInHistory(singers, todayData, todayMeta);
+
+      todayPromise.then(function (liveData) {
+        if (todayController && liveData && liveData.items && (!todayData || !todayData.items)) {
+          todayController.update(liveData);
+        }
+      });
+
+      // 若使用的是快速缓存或超时兜底，当 live 接口返回时无缝增量刷新
+      recentPromise.then(function (liveItems) {
+        if (ruController && liveItems && liveItems.length) {
+          ruController.updateAll(liveItems);
         }
       });
 
@@ -624,6 +1229,17 @@
       // 阶段 1: 立即使用 /api/singers 自带数据渲染首屏并解除遮罩，耗时仅 ~150-300ms！
       render(null);
 
+      // 支持从 404 页面或外链携带 ?request=1 自动拉起「请求新增歌手」弹窗
+      try {
+        var sp = new URLSearchParams(location.search);
+        if (sp.get('request') === '1' && window.SingerRequest) {
+          SingerRequest.open();
+          var clean = new URL(location.href);
+          clean.searchParams.delete('request');
+          history.replaceState(null, '', clean.pathname + (clean.search ? clean.search : ''));
+        }
+      } catch (e) {}
+
       // 把全量歌手快照存入 sessionStorage，方便进入歌手页时 0ms 瞬间显示歌手标题与头像
       try { sessionStorage.setItem('all_singers', JSON.stringify(singers)); } catch (e) {}
 
@@ -633,17 +1249,8 @@
       var topIdInit = (pinnedIdInit && singers.some(function (s) { return s.id === pinnedIdInit; })) ? pinnedIdInit : (sortedInit[0] && sortedInit[0].id);
       if (topIdInit) refreshTagYears(topIdInit);
 
-      // 阶段 3: 后台智能预加载 —— 自动在闲时预热最有可能点击的歌手页面具体数据（头版歌手 + 前 2 位其他歌手）
-      var preloadCandidates = [];
-      if (topIdInit) preloadCandidates.push(topIdInit);
-      sortedInit.forEach(function (s) {
-        if (s.id !== topIdInit && preloadCandidates.length < 3) preloadCandidates.push(s.id);
-      });
-
+      // 阶段 3: 闲时仅预拉取静态世界地图 SVG 底图(0 次 D1 读); 歌手接口数据改为悬停/聚焦歌手卡时按需预取
       var doBackgroundPreload = function () {
-        // 1) 优先预载头版歌手具体信息(演出/标签/微简介)
-        preloadCandidates.forEach(function (sid) { prefetchSinger(sid); });
-        // 2) 预拉取地图 SVG 底图(1MB)
         fetch('/images/world.svg').catch(function () {});
       };
 

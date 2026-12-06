@@ -10,11 +10,16 @@
  * 留给 /api/video-meta 抓取时(normalizeBilibiliUrl + redirect follow 后取 res.url 的 BV)。
  */
 
-/** bilibili host 判定(与 submissions.js isBilibiliUrl / track-time.js isBilibili 同源) */
-export function isBilibiliUrl(raw) {
+const BILI_HOSTS = new Set(['b23.tv', 'bilibili.com', 'www.bilibili.com', 'm.bilibili.com']);
+const YT_ID_RE = /^[A-Za-z0-9_-]{6,20}$/;
+
+/** bilibili host 判定(精确白名单、禁端口/凭据;httpsOnly=true 时仅接受 https:) */
+export function isBilibiliUrl(raw, { httpsOnly = false } = {}) {
   try {
-    const h = new URL(String(raw || '').trim()).hostname.toLowerCase();
-    return h === 'bilibili.com' || h.endsWith('.bilibili.com') || h === 'b23.tv' || h.endsWith('.b23.tv');
+    const u = new URL(String(raw || '').trim());
+    if (httpsOnly ? u.protocol !== 'https:' : (u.protocol !== 'https:' && u.protocol !== 'http:')) return false;
+    if (u.port || u.username || u.password) return false;
+    return BILI_HOSTS.has(u.hostname.toLowerCase());
   } catch { return false; }
 }
 
@@ -35,19 +40,28 @@ export function providerOf(raw) {
   return '';
 }
 
-/** 从 YouTube URL 提取 video_id(v= / youtu.be 短链 / /embed|shorts|live|v/ 路径);无 → '' */
+/** 从 YouTube URL 提取 video_id(v= / youtu.be 短链 / /embed|shorts|live|v/ 路径);校验 6-20 位合法字符,无 → '' */
 export function youtubeVideoId(raw) {
   const s = String(raw || '').trim();
+  let candidate = '';
   try {
     const u = new URL(s);
-    if (u.hostname === 'youtu.be') return u.pathname.replace(/^\//, '').split('/')[0] || '';
-    const v = u.searchParams.get('v');
-    if (v) return v;
-    const m = /^\/(?:embed|shorts|live|v)\/([A-Za-z0-9_-]{6,})/.exec(u.pathname);
-    if (m) return m[1];
+    if (u.hostname.toLowerCase() === 'youtu.be') {
+      candidate = u.pathname.replace(/^\//, '').split('/')[0] || '';
+    } else {
+      const v = u.searchParams.get('v');
+      if (v) candidate = v;
+      else {
+        const m = /^\/(?:embed|shorts|live|v)\/([A-Za-z0-9_-]{6,20})(?:[/?#]|$)/.exec(u.pathname);
+        if (m) candidate = m[1];
+      }
+    }
   } catch (e) { /* fallthrough */ }
-  const m2 = /[?&]v=([A-Za-z0-9_-]{6,})/.exec(s);
-  return m2 ? m2[1] : '';
+  if (!candidate) {
+    const m2 = /[?&]v=([A-Za-z0-9_-]{6,20})(?:[&#]|$)/.exec(s);
+    if (m2) candidate = m2[1];
+  }
+  return YT_ID_RE.test(candidate) ? candidate : '';
 }
 
 /** 从 bilibili URL 提取视频路径段:BVxxxx 或 av123;b23 短链 follow 前取不到 → '' */
@@ -60,10 +74,17 @@ export function biliVideoId(raw) {
   return '';
 }
 
-/** 归一 bilibili 链接到 canonical /video/<BV|av>(有视频段才归,无则原样,供抓取端 b23 redirect 用) */
+/** 归一 bilibili 链接到 canonical https://.../video/<BV|av>(无视频段时将 http 升级为 https,供抓取端 b23 redirect 用) */
 export function normalizeBilibiliUrl(rawUrl) {
   const id = biliVideoId(rawUrl);
-  return id ? 'https://www.bilibili.com/video/' + id : rawUrl;
+  if (id) return 'https://www.bilibili.com/video/' + id;
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    if (u.protocol === 'http:') u.protocol = 'https:';
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
 }
 
 /** 统一解析入口(读路径用):命中白名单且能解析出稳定 video_id → {provider, video_id} | null。

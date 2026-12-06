@@ -206,3 +206,41 @@ CREATE TABLE IF NOT EXISTS video_meta (
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (provider, video_id)
 );
+
+-- 歌手用户微简介(v13)
+CREATE TABLE IF NOT EXISTS singer_intros (
+  id            TEXT PRIMARY KEY,
+  singer_id     TEXT NOT NULL,
+  user_id       TEXT NOT NULL,
+  content       TEXT NOT NULL,
+  status        TEXT NOT NULL DEFAULT 'pending',
+  reject_reason TEXT DEFAULT '',
+  created_at    TEXT NOT NULL,
+  reviewed_at   TEXT,
+  UNIQUE(singer_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_singer_intros_lookup ON singer_intros(singer_id, status);
+CREATE INDEX IF NOT EXISTS idx_singer_intros_review ON singer_intros(status, created_at);
+
+-- 演出详情问题反馈(v14)
+CREATE TABLE IF NOT EXISTS performance_issues (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  performance_id TEXT NOT NULL REFERENCES performances(id) ON DELETE CASCADE,
+  link_id        INTEGER,
+  user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  issue_type     TEXT NOT NULL CHECK(issue_type IN ('broken_link', 'other')),
+  comment        TEXT DEFAULT '',
+  status         TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'resolved', 'dismissed')),
+  created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+  resolved_at    TEXT,
+  resolved_by    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_issues_perf ON performance_issues(performance_id);
+CREATE INDEX IF NOT EXISTS idx_issues_status ON performance_issues(status, created_at);
+
+-- v17 读路径复合索引优化
+CREATE INDEX IF NOT EXISTS idx_perf_singer_status_del ON performances(singer, status, is_deleted);
+CREATE INDEX IF NOT EXISTS idx_perf_status_del_reviewed ON performances(status, is_deleted, reviewed_at DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_perf_user_singer_del ON performances(user_id, singer, is_deleted);
+CREATE INDEX IF NOT EXISTS idx_reactions_perf_type ON reactions(performance_id, type);
+CREATE INDEX IF NOT EXISTS idx_perf_credits_user ON performance_credits(user_id, performance_id);

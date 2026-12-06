@@ -45,7 +45,19 @@
     alert: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>',
     // 标签 / 别名 (标牌 + 圆孔)
     tag: '<path d="M12 2H2v10l9.29 9.29c.94.94 2.48.94 3.42 0l6.58-6.58c.94-.94.94-2.48 0-3.42L12 2Z"/><path d="M7 7h.01"/>',
-    alias: '<path d="M12 2H2v10l9.29 9.29c.94.94 2.48.94 3.42 0l6.58-6.58c.94-.94.94-2.48 0-3.42L12 2Z"/><path d="M7 7h.01"/>'
+    alias: '<path d="M12 2H2v10l9.29 9.29c.94.94 2.48.94 3.42 0l6.58-6.58c.94-.94.94-2.48 0-3.42L12 2Z"/><path d="M7 7h.01"/>',
+    // 运动鞋/巡演足迹
+    shoe: '<path d="M4 6h5.4a1 1 0 0 1 .86.5l1.07 1.82a3 3 0 0 0 1.9 1.41l4.67 1.11a4 4 0 0 1 3.07 3.9v2.26a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1z"/><path d="M14 13l1-2"/><path d="M10 12l1.5-3"/><path d="M8 18v-1a4 4 0 0 0-4-4H3"/>',
+    // 评论气泡
+    comment: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+    // 更多操作（水平三点）
+    more: '<circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/>',
+    // 五角星
+    star: '<path d="M12 2l2.9 6.6 7.1.6-5.4 4.7 1.6 7-6.2-3.6-6.2 3.6 1.6-7L2 9.2l7.1-.6z"/>',
+    // 帮助问号
+    help: '<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    // 刷新
+    refresh: '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>'
   };
 
   /**
@@ -55,15 +67,81 @@
    * @returns {string}
    */
   function iconSvg(kind, className) {
-    var paths = ICONS[kind] || kind || '';
-    var cls = className ? ' class="' + className + '"' : '';
+    var paths = Object.prototype.hasOwnProperty.call(ICONS, kind) ? ICONS[kind] : '';
+    var cls = className ? ' class="' + escAttr(className) + '"' : '';
     return '<svg viewBox="0 0 24 24"' + cls + ' aria-hidden="true" focusable="false" fill="none"'
       + ' stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
       + paths + '</svg>';
   }
 
+  function escAttr(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+      .replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  /**
+   * 统一的图标按钮工厂函数(参照 GeoGuide createIconButton)
+   * @param {object} options { icon, label, title, baseClass, variant, className, href, attrs, onClick }
+   * @returns {HTMLElement}
+   */
+  function createButton(options) {
+    var opts = options || {};
+    var el = document.createElement(opts.href ? 'a' : 'button');
+    if (opts.href) el.href = opts.href;
+    else el.type = 'button';
+
+    var baseClass = opts.baseClass !== undefined ? opts.baseClass : 'ghost-icon-btn';
+    var cls = baseClass;
+    if (opts.variant && baseClass === 'ghost-icon-btn') cls += ' ghost-icon-btn--' + opts.variant;
+    if (opts.danger && baseClass === 'ghost-icon-btn' && opts.variant !== 'danger') cls += ' ghost-icon-btn--danger';
+    if (opts.className) cls += (cls ? ' ' : '') + opts.className;
+    el.className = cls;
+
+    var label = opts.label || opts.title || '';
+    if (opts.title || label) el.title = opts.title || label;
+    if (label) el.setAttribute('aria-label', label);
+    if (opts.icon) el.innerHTML = iconSvg(opts.icon);
+    if (opts.attrs) {
+      Object.keys(opts.attrs).forEach(function (k) {
+        if (opts.attrs[k] != null) el.setAttribute(k, String(opts.attrs[k]));
+      });
+    }
+    if (typeof opts.onClick === 'function') el.addEventListener('click', opts.onClick);
+    return el;
+  }
+
+  /**
+   * 统一图标按钮 HTML 字符串生成器(用于模板拼接场景)
+   */
+  function buttonHtml(options) {
+    var opts = options || {};
+    var tag = opts.href ? 'a' : 'button';
+    var baseClass = opts.baseClass !== undefined ? opts.baseClass : 'ghost-icon-btn';
+    var cls = baseClass;
+    if (opts.variant && baseClass === 'ghost-icon-btn') cls += ' ghost-icon-btn--' + opts.variant;
+    if (opts.danger && baseClass === 'ghost-icon-btn' && opts.variant !== 'danger') cls += ' ghost-icon-btn--danger';
+    if (opts.className) cls += (cls ? ' ' : '') + opts.className;
+
+    var label = opts.label || opts.title || '';
+    var title = opts.title || label;
+    var attrStr = opts.href ? ' href="' + escAttr(opts.href) + '"' : ' type="button"';
+    attrStr += ' class="' + escAttr(cls) + '"';
+    if (title) attrStr += ' title="' + escAttr(title) + '"';
+    if (label) attrStr += ' aria-label="' + escAttr(label) + '"';
+    if (opts.attrs) {
+      Object.keys(opts.attrs).forEach(function (k) {
+        if (opts.attrs[k] != null) attrStr += ' ' + k + '="' + escAttr(opts.attrs[k]) + '"';
+      });
+    }
+    var inner = opts.icon ? iconSvg(opts.icon) : (opts.fallbackText ? escAttr(opts.fallbackText) : '');
+    return '<' + tag + attrStr + '>' + inner + '</' + tag + '>';
+  }
+
   root.Icons = {
     get: iconSvg,
+    createButton: createButton,
+    buttonHtml: buttonHtml,
     PATHS: ICONS
   };
 

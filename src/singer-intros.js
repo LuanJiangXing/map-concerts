@@ -86,7 +86,7 @@ async function handleGet(request, env, url) {
 async function handlePost(request, env) {
   const user = await requireUser(request, env);
   csrfCheck(request);
-  await checkRateLimit(env, `user:${user.id}`, 'singer_intro_post', 10, 60);
+  await checkRateLimit(env, `user:${user.id}`, 'singer_intro_post', 60, 10);
 
   const body = await readBody(request);
   const singerId = String(body.singer_id || '').trim();
@@ -181,7 +181,12 @@ export async function handleSingerIntros(request, env, url) {
 
   const idMatch = pathname.match(/^\/api\/singer-intros\/([^/]+)$/);
   if (idMatch) {
-    const id = decodeURIComponent(idMatch[1]);
+    let id;
+    try {
+      id = decodeURIComponent(idMatch[1]);
+    } catch {
+      throw new HttpError(400, '非法简介 id');
+    }
     if (method === 'PATCH') return handlePatch(request, env, id);
     if (method === 'DELETE') return handleDelete(request, env, id);
   }

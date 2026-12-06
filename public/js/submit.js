@@ -18,10 +18,57 @@
 
   /** 手动接管坐标:编辑 f-lat/f-lng 后,blur 不再用 geocode 覆盖 */
   function markCoordsManual() {
-    coordsTouched = true;
-    cityFilledFrom = '';
+    var latVal = q('f-lat') ? q('f-lat').value.trim() : '';
+    var lngVal = q('f-lng') ? q('f-lng').value.trim() : '';
+    if (latVal === '' && lngVal === '') {
+      coordsTouched = false;
+      cityFilledFrom = '';
+    } else {
+      coordsTouched = true;
+      cityFilledFrom = '';
+    }
     var g = q('geo-msg');
     if (g) g.hidden = true; // 用户已手动接管,解析提示不再适用
+  }
+
+  /** 确保城市坐标已填:若为空,优先匹配 cityMap,否则尝试服务端 geocode 解析 */
+  function ensureCityCoordinates(city) {
+    var c = (city || '').trim();
+    if (!c) return Promise.resolve(null);
+    var latEl = q('f-lat'), lngEl = q('f-lng');
+    var latVal = latEl ? latEl.value.trim() : '';
+    var lngVal = lngEl ? lngEl.value.trim() : '';
+    if (latVal !== '' && lngVal !== '' && Number.isFinite(Number(latVal)) && Number.isFinite(Number(lngVal))) {
+      return Promise.resolve({ lat: Number(latVal), lng: Number(lngVal) });
+    }
+    if (cityMap[c]) {
+      if (latEl) latEl.value = cityMap[c].lat;
+      if (lngEl) lngEl.value = cityMap[c].lng;
+      cityFilledFrom = c;
+      coordsTouched = false;
+      var g = q('geo-msg');
+      if (g) g.hidden = true;
+      return Promise.resolve(cityMap[c]);
+    }
+    return fetch('/api/geocode?q=' + encodeURIComponent(c))
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var results = (d && d.results) || [];
+        if (results[0]) {
+          if (latEl) latEl.value = results[0].lat;
+          if (lngEl) lngEl.value = results[0].lng;
+          cityFilledFrom = c;
+          coordsTouched = false;
+          var geoMsg = q('geo-msg');
+          if (geoMsg) geoMsg.hidden = true;
+          if (window.AppDialog && AppDialog.toast) {
+            AppDialog.toast('已解析坐标：' + (results[0].label || ''), { type: 'success' });
+          }
+          return { lat: results[0].lat, lng: results[0].lng };
+        }
+        return null;
+      })
+      .catch(function () { return null; });
   }
 
   /** GET /api/cities → datalist option + cityMap(精确匹配 lookup)。
@@ -382,15 +429,15 @@
       if (u && u.value.trim()) { step1Ok = true; break; }
     }
 
-    // Step 2: 演出档案 — 歌手、标题、年份、形式、城市、坐标
+    // Step 2: 演出档案 — 歌手、标题、形式必填；年份与城市选填（填了城市则需同步有坐标）
     var sVal = q('f-singer') ? q('f-singer').value : '';
     var tVal = q('f-title') ? q('f-title').value.trim() : '';
-    var yVal = q('f-year') ? q('f-year').value.trim() : '';
     var typeVal = q('f-type') ? q('f-type').value : '';
     var cVal = q('f-city') ? q('f-city').value.trim() : '';
     var latVal = q('f-lat') ? q('f-lat').value.trim() : '';
     var lngVal = q('f-lng') ? q('f-lng').value.trim() : '';
-    var step2Ok = !!(sVal && sVal !== '__request__' && tVal && yVal && typeVal && cVal && latVal && lngVal);
+    var geoOk = !cVal || (latVal !== '' && lngVal !== '');
+    var step2Ok = !!(sVal && sVal !== '__request__' && tVal && typeVal && geoOk);
 
     // Step 3: 曲目与标签 — 选填，有任何输入即算完成
     var step3Ok = (typeof hasSongInput === 'function' && hasSongInput()) || (selectedTagIds && Object.keys(selectedTagIds).length > 0);
@@ -558,15 +605,12 @@
         if (has) {
           if (window.AppDialog) {
             AppDialog.confirm({
-              title: '覆盖已有逐曲',
               message: '整段导入会覆盖当前已填写的逐曲列表，继续导入吗？',
               confirmText: '确认覆盖',
               danger: true
             }).then(function (ok) {
               if (ok) proceedImport();
             });
-          } else if (window.confirm('整段导入会覆盖当前已填的逐曲行,继续吗?')) {
-            proceedImport();
           }
         } else {
           proceedImport();
@@ -607,7 +651,8 @@
     q('f-city').value = r.city || '';
     q('f-lat').value = r.lat != null ? r.lat : '';
     q('f-lng').value = r.lng != null ? r.lng : '';
-    // 回填的已有坐标视为已确认 → blur 不再用 geocode 覆盖(edit/draft 模式)
+    cityFilledFrom = (r.city || '').trim();
+    // 回填的已有坐标视为已确认 → 只要城市未被修改,blur 不用 geocode 重复覆盖(edit/draft 模式)
     if ((r.lat != null && r.lat !== '') || (r.lng != null && r.lng !== '')) coordsTouched = true;
     // 回填的已有「形式」是已确认字段 → 解析预填不再自动改 type(R4/R7:只填空)
     if (r.type) typeTouched = true;
@@ -815,10 +860,11 @@
 
   function showLinksMsg(txt, isErr) {
     var msg = q('links-msg');
-    if (!msg) return;
-    msg.textContent = txt;
-    msg.classList.toggle('err', !!isErr);
-    msg.hidden = false;
+    if (msg) msg.hidden = true;
+    if (!txt) return;
+    if (window.AppDialog && AppDialog.toast) {
+      AppDialog.toast(txt, { type: isErr ? 'warning' : 'info' });
+    }
   }
 
   /** 歌手 id → 展示名(用于预填摘要)。 */
@@ -1532,13 +1578,13 @@
     return {
       singer: singerVal === '__request__' ? '' : singerVal,
       title: q('f-title').value.trim(),
-      year: Number(q('f-year').value),
+      year: q('f-year').value.trim() === '' ? null : Number(q('f-year').value),
       date: q('f-date').value.trim(),
       type: q('f-type').value,
       venue: q('f-venue').value.trim(),
       city: q('f-city').value.trim(),
-      lat: Number(q('f-lat').value),
-      lng: Number(q('f-lng').value),
+      lat: q('f-lat').value.trim() === '' ? null : Number(q('f-lat').value),
+      lng: q('f-lng').value.trim() === '' ? null : Number(q('f-lng').value),
       note: q('f-note').value.trim(),
       links: links,
       tracks: tracks,
@@ -1562,12 +1608,14 @@
           q('f-lat').value = cityMap[c].lat;
           q('f-lng').value = cityMap[c].lng;
           cityFilledFrom = c;
+          coordsTouched = false;
           if (geoMsg) geoMsg.hidden = true;
-        } else if (!coordsTouched && c !== cityFilledFrom) {
-          // 改城市 → 旧坐标已失效(非库内、非手改时清空,等 blur 去解析新城市)
+        } else if (c !== cityFilledFrom) {
+          // 改城市且不在 cityMap → 旧城市坐标已失效,清空并解除锁定,等待 blur 解析新城市
           q('f-lat').value = '';
           q('f-lng').value = '';
           cityFilledFrom = '';
+          coordsTouched = false;
           if (geoMsg) geoMsg.hidden = true;
         }
       });
@@ -1575,32 +1623,41 @@
       cityEl.addEventListener('blur', function () {
         var c = this.value.trim();
         var geoMsg = q('geo-msg');
-        if (!c || cityMap[c] || coordsTouched) return;
-        if (q('f-lat').value !== '' || q('f-lng').value !== '') return;
+        if (!c || cityMap[c]) return;
+        // 如果当前坐标非空,且是用户手动修改后的坐标(或者是未改变的原城市坐标),则不覆盖
+        if (coordsTouched && q('f-lat').value !== '' && q('f-lng').value !== '') return;
+        if (cityFilledFrom === c && q('f-lat').value !== '' && q('f-lng').value !== '') return;
+
         geoInFlight = c;
         fetch('/api/geocode?q=' + encodeURIComponent(c))
           .then(function (r) { return r.json(); })
           .then(function (d) {
-            // 防串:仅当未手改、仍是本次 q、城市未被再改时才应用迟到结果
-            if (coordsTouched || geoInFlight !== c || q('f-city').value.trim() !== c) return;
+            // 防串:仅当未被手动输入接管、仍是本次 q、城市未被再改时才应用迟到结果
+            if ((coordsTouched && q('f-lat').value !== '' && q('f-lng').value !== '') ||
+                geoInFlight !== c || q('f-city').value.trim() !== c) return;
             var results = (d && d.results) || [];
             if (results[0]) {
               q('f-lat').value = results[0].lat;
               q('f-lng').value = results[0].lng;
               cityFilledFrom = c;
-              if (geoMsg) {
-                geoMsg.textContent = '已解析坐标: ' + (results[0].label || '');
-                geoMsg.hidden = false;
+              coordsTouched = false;
+              if (geoMsg) geoMsg.hidden = true;
+              if (window.AppDialog && AppDialog.toast) {
+                AppDialog.toast('已解析坐标：' + (results[0].label || ''), { type: 'success' });
               }
-            } else if (geoMsg) {
-              geoMsg.textContent = '城市未识别，请手填经纬度';
-              geoMsg.hidden = false;
+            } else {
+              if (geoMsg) geoMsg.hidden = true;
+              if (window.AppDialog && AppDialog.toast) {
+                AppDialog.toast('城市未识别，请手填经纬度', { type: 'warning' });
+              }
             }
           })
           .catch(function () {
-            if (geoMsg && !coordsTouched && geoInFlight === c && q('f-city').value.trim() === c) {
-              geoMsg.textContent = '城市未识别，请手填经纬度';
-              geoMsg.hidden = false;
+            if (!coordsTouched && geoInFlight === c && q('f-city').value.trim() === c) {
+              if (geoMsg) geoMsg.hidden = true;
+              if (window.AppDialog && AppDialog.toast) {
+                AppDialog.toast('城市未识别，请手填经纬度', { type: 'warning' });
+              }
             }
           })
           .finally(function () {
@@ -1625,7 +1682,8 @@
     var preselectSinger = params.get('singer') || '';
     var mode = 'new';
 
-    Auth.requireSession(q('auth-gate'), function () {
+    Auth.requireSession(q('auth-gate'), function (sessionUser) {
+      var isAdminUser = !!(sessionUser && sessionUser.role === 'admin');
       q('auth-gate').hidden = true;
       q('submit-form').hidden = false;
 
@@ -1691,7 +1749,23 @@
         var v = this.value;
         if (v === '__request__') {
           this.value = loadedSinger;
-          if (window.SingerRequest) SingerRequest.open();
+          if (window.SingerRequest) {
+            SingerRequest.open({
+              onSuccess: function (data) {
+                if (data && data.status === 'approved') {
+                  var msg = data.active === 0
+                    ? '歌手已直接创建（停用/筹备状态，可在审核页上线）'
+                    : '歌手已直接创建并上线';
+                  if (window.AppDialog) AppDialog.toast(msg, { type: 'success', duration: 3000 });
+                  if (data.active !== 0 && data.singer_id) {
+                    loadSingers(data.singer_id).then(function () { loadCatalog(); });
+                  }
+                } else if (window.AppDialog) {
+                  AppDialog.toast('请求已提交，审核通过后即收录', { type: 'success', duration: 3500 });
+                }
+              }
+            });
+          }
           return;
         }
         if (v === loadedSinger) return;
@@ -1704,7 +1778,6 @@
           };
           if (window.AppDialog) {
             AppDialog.confirm({
-              title: '切换歌手确认',
               message: '切换歌手会清空当前已填写的歌曲与逐曲列表，确认切换吗？',
               confirmText: '确认切换',
               danger: true
@@ -1716,32 +1789,41 @@
               }
             });
             return;
-          } else {
-            if (!window.confirm('切换歌手会清空已填的歌曲与整场逐曲表,继续吗?')) { sel.value = loadedSinger; return; }
-            proceedChangeSinger();
-            return;
           }
         }
         loadCatalog();
       });
 
-      loadSingers(preselectSinger).then(function () { return loadCatalog(); }).then(function () {
-        if (editId) {
-          mode = 'edit';
-          q('submit-title').textContent = '编辑待审核提交';
-          q('submit-hint').textContent = '修改后保存,仍在原条目上更新。';
-          q('save-btn').textContent = '保存修改';
-          fetch('/api/my-submissions').then(function (r) { return r.json(); }).then(function (list) {
-            var t = list.filter(function (x) { return x.id === editId; })[0];
-            if (t) loadRow(t);
-          });
-        } else if (draftId) {
-          mode = 'draft';
+      if (editId) {
+        mode = 'edit';
+        q('submit-title').textContent = '编辑待审核提交';
+        q('submit-hint').textContent = '修改后保存,仍在原条目上更新。';
+        q('save-btn').textContent = '保存修改';
+      } else if (draftId) {
+        mode = 'draft';
+        if (isAdminUser) {
+          q('submit-title').textContent = '修改演出 · 已审核条目';
+          q('submit-hint').textContent = '管理员修改提交后将直接合并生效，无需再次审核。';
+          q('save-btn').textContent = '保存并生效';
+        } else {
           q('submit-title').textContent = '建议修改 · 已审核条目';
           q('submit-hint').textContent = '你的修改将以草稿提交,管理员审核通过后替换原条目。';
           q('save-btn').textContent = '提交修改建议';
-          fetch('/api/performances').then(function (r) { return r.json(); }).then(function (list) {
-            var t = list.filter(function (x) { return x.id === draftId; })[0];
+        }
+      } else if (isAdminUser) {
+        q('submit-hint').textContent = '管理员提交演出将直接发布生效，无需再次审核。';
+        q('save-btn').textContent = '发布演出';
+      }
+
+      loadSingers(preselectSinger).then(function () { return loadCatalog(); }).then(function () {
+        if (editId) {
+          fetch('/api/my-submissions?id=' + encodeURIComponent(editId)).then(function (r) { return r.json(); }).then(function (list) {
+            var t = Array.isArray(list) ? list[0] : null;
+            if (t) loadRow(t);
+          });
+        } else if (draftId) {
+          fetch('/api/performances?id=' + encodeURIComponent(draftId)).then(function (r) { return r.json(); }).then(function (list) {
+            var t = Array.isArray(list) ? list[0] : null;
             if (t) loadRow(t);
           });
         }
@@ -1752,38 +1834,109 @@
     q('submit-form').addEventListener('submit', function (e) {
       e.preventDefault();
       var err = q('form-err');
-      var tErr = validateTracks();
-      if (tErr) { err.textContent = tErr; err.hidden = false; return; }
-      var data = collect();
-      if (!data.singer) { err.textContent = '请选择歌手'; err.hidden = false; return; }
-      if (!data.type) { err.textContent = '请选择形式'; err.hidden = false; return; }
-      if (!data.title || !data.city || !data.year) { err.textContent = '标题 / 年份 / 城市必填'; err.hidden = false; return; }
-      if (!data.lat || !data.lng) { err.textContent = '请补齐经纬度坐标'; err.hidden = false; return; }
-      if (data.title.length > 50) { err.textContent = '标题过长(≤50 字)'; err.hidden = false; return; }
-      if (data.note.length > 500) { err.textContent = '备注过长(≤500 字)'; err.hidden = false; return; }
-      if (data.links.length > 10) { err.textContent = '链接最多 10 条'; err.hidden = false; return; }
-      for (var i = 0; i < data.links.length; i++) {
-        if (data.links[i].label.length > 100) { err.textContent = '链接名过长(≤100 字)'; err.hidden = false; return; }
-        if (data.links[i].url.length > 200) { err.textContent = '链接过长(≤200 字)'; err.hidden = false; return; }
-      }
-      var target = mode === 'edit' ? editId : (mode === 'draft' ? draftId : null);
-      var url = target ? '/api/submissions/' + encodeURIComponent(target) : '/api/submissions';
-      var method = target ? 'PATCH' : 'POST';
-      var btn = q('save-btn');
-      btn.disabled = true;
-      Auth.request(method, url, data).then(function (r) {
-        btn.disabled = false;
-        if (r.ok) {
-          try { localStorage.setItem('last_submitted_singer', data.singer); } catch (e) {}
-          // 提交即时反馈:本轮歌曲去向在「我的提交」页顶部横幅显示(song_report 为后端权威)
-          var rep = r.data.song_report;
-          if (rep && ((rep.attached && rep.attached.length) || (rep.pending && rep.pending.length) || (rep.duplicate && rep.duplicate.length))) {
-            try { sessionStorage.setItem('singer_song_report', JSON.stringify({ attached: rep.attached, pending: rep.pending, duplicate: rep.duplicate })); } catch (e) {}
-          }
-          location.href = '/my-submissions';
+      if (err) err.hidden = true;
+      function fail(m, focusId) {
+        if (window.AppDialog && AppDialog.alert) {
+          AppDialog.alert({ message: m, confirmText: '知道了' }).then(function () {
+            if (focusId && q(focusId)) q(focusId).focus();
+          });
+        } else if (window.AppDialog && AppDialog.toast) {
+          AppDialog.toast(m, { type: 'error' });
         }
-        else { err.textContent = r.data.error || '提交失败'; err.hidden = false; }
-      });
+      }
+      var tErr = validateTracks();
+      if (tErr) { fail(tErr); return; }
+      var data = collect();
+
+      // 1) 必填校验（硬拦截，不可提交）
+      var missingReq = [];
+      var firstReqId = '';
+      if (!data.singer) { missingReq.push('歌手'); if (!firstReqId) firstReqId = 'f-singer'; }
+      if (!data.title) { missingReq.push('标题'); if (!firstReqId) firstReqId = 'f-title'; }
+      if (!data.type) { missingReq.push('形式'); if (!firstReqId) firstReqId = 'f-type'; }
+      if (missingReq.length) {
+        fail('请填写必填项：' + missingReq.join('、'), firstReqId);
+        return;
+      }
+
+      if (data.year != null && (!Number.isInteger(data.year) || data.year < 1900 || data.year > 2100)) {
+        fail('年份需在 1900-2100 之间', 'f-year');
+        return;
+      }
+      if (data.title.length > 50) { fail('标题过长（≤50 字）', 'f-title'); return; }
+      if (data.note.length > 500) { fail('备注过长（≤500 字）', 'f-note'); return; }
+      if (data.links.length > 10) { fail('链接最多 10 条'); return; }
+      for (var i = 0; i < data.links.length; i++) {
+        if (data.links[i].label.length > 100) { fail('链接名过长（≤100 字）'); return; }
+        if (data.links[i].url.length > 200) { fail('链接过长（≤200 字）'); return; }
+      }
+
+      function sendRequest() {
+        var target = mode === 'edit' ? editId : (mode === 'draft' ? draftId : null);
+        var url = target ? '/api/submissions/' + encodeURIComponent(target) : '/api/submissions';
+        var method = target ? 'PATCH' : 'POST';
+        var btn = q('save-btn');
+        btn.disabled = true;
+        Auth.request(method, url, data).then(function (r) {
+          btn.disabled = false;
+          if (r.ok) {
+            try { localStorage.setItem('last_submitted_singer', data.singer); } catch (e) {}
+            // 提交即时反馈:本轮歌曲去向在「我的提交」页顶部横幅显示(song_report 为后端权威)
+            var rep = r.data.song_report;
+            if (rep && ((rep.attached && rep.attached.length) || (rep.pending && rep.pending.length) || (rep.duplicate && rep.duplicate.length))) {
+              try { sessionStorage.setItem('singer_song_report', JSON.stringify({ attached: rep.attached, pending: rep.pending, duplicate: rep.duplicate })); } catch (e) {}
+            }
+            if (r.data && r.data.mode === 'merged' && window.AppDialog && AppDialog.toast) {
+              AppDialog.toast('修改已直接合并生效', { type: 'success', duration: 1500 });
+              setTimeout(function () { location.href = '/my-submissions'; }, 450);
+              return;
+            }
+            location.href = '/my-submissions';
+          }
+          else { fail(r.data.error || '提交失败'); }
+        });
+      }
+
+      var proceedSubmit = function (coords) {
+        if (coords) {
+          data.lat = coords.lat;
+          data.lng = coords.lng;
+        }
+        if (data.city) {
+          if (data.lat == null || data.lng == null || !Number.isFinite(Number(data.lat)) || !Number.isFinite(Number(data.lng))) {
+            fail('已填写城市但未能识别坐标，请补填经纬度或清空城市后再提交', 'f-lat');
+            return;
+          }
+        } else {
+          data.lat = null;
+          data.lng = null;
+        }
+
+        // 2) 非必填关键字段缺失提示（软提醒，允许用户选择补充或直接提交）
+        var missingOpt = [];
+        var firstOptId = '';
+        if (data.year == null) { missingOpt.push('年份'); if (!firstOptId) firstOptId = 'f-year'; }
+        if (!data.city) { missingOpt.push('城市'); if (!firstOptId) firstOptId = 'f-city'; }
+        if (missingOpt.length && window.AppDialog && AppDialog.confirm) {
+          AppDialog.confirm({
+            message: '未填写「' + missingOpt.join('、') + '」，补充后档案会更完整。要继续直接提交吗？',
+            confirmText: '直接提交',
+            cancelText: '返回补充'
+          }).then(function (ok) {
+            if (ok) sendRequest();
+            else if (firstOptId && q(firstOptId)) q(firstOptId).focus();
+          });
+          return;
+        }
+
+        sendRequest();
+      };
+
+      if (data.city && (data.lat == null || data.lng == null || !Number.isFinite(Number(data.lat)) || !Number.isFinite(Number(data.lng)))) {
+        ensureCityCoordinates(data.city).then(proceedSubmit);
+      } else {
+        proceedSubmit();
+      }
     });
   });
 })();

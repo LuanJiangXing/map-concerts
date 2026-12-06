@@ -33,13 +33,21 @@
     var years = (opts.years || []).slice();
     var onToggle = opts.onToggle || function () {};
     var onClear = opts.onClear || null;
+    var onRangeChange = opts.onRangeChange || function () {};
     var ariaLabel = opts.ariaLabel || '按年份筛选';
 
     var state = {
       counts: {},
       selected: new Set(),
       activeYears: new Set(),
-      summary: opts.summary || ''
+      summary: opts.summary || '',
+      mode: 'distribution',
+      odysseyRange: {
+        startYear: years.length ? years[0] : 2000,
+        endYear: years.length ? years[years.length - 1] : 2026,
+        startMonth: 1,
+        endMonth: 12
+      }
     };
 
     host.innerHTML = '';
@@ -62,13 +70,32 @@
     summary.setAttribute('aria-live', 'polite');
     head.appendChild(summary);
 
+    function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+    function notifyOdysseyRange() {
+      onRangeChange(Object.assign({}, state.odysseyRange));
+    }
+
     var reset = null;
     if (onClear) {
       reset = document.createElement('button');
       reset.type = 'button';
       reset.className = 'yearbar__reset';
       reset.textContent = '全部';
-      reset.addEventListener('click', function () { onClear(); });
+      reset.addEventListener('click', function () {
+        if (state.mode === 'odyssey') {
+          if (years.length) {
+            state.odysseyRange.startYear = years[0];
+            state.odysseyRange.endYear = years[years.length - 1];
+            state.odysseyRange.startMonth = 1;
+            state.odysseyRange.endMonth = 12;
+          }
+          notifyOdysseyRange();
+          updateOdysseyUI();
+          return;
+        }
+        onClear();
+      });
       head.appendChild(reset);
     }
 
@@ -76,14 +103,44 @@
     var track = document.createElement('div');
     track.className = 'yearbar__track';
 
+    function handleYearClick(y, e) {
+      if (state.mode === 'odyssey') {
+        var r = state.odysseyRange;
+        if (e && e.shiftKey && r.startYear) {
+          r.startYear = Math.min(r.startYear, y);
+          r.endYear = Math.max(r.endYear, y);
+          r.startMonth = 1;
+          r.endMonth = 12;
+        } else if (r.startYear === r.endYear && r.startYear !== y) {
+          r.startYear = Math.min(r.startYear, y);
+          r.endYear = Math.max(r.endYear, y);
+          r.startMonth = 1;
+          r.endMonth = 12;
+        } else {
+          r.startYear = y;
+          r.endYear = y;
+          r.startMonth = 1;
+          r.endMonth = 12;
+        }
+        notifyOdysseyRange();
+        updateOdysseyUI();
+        return;
+      }
+      onToggle(y);
+    }
+
     var ticks = {};
+    var firstYear = years.length ? years[0] : null;
+    var lastYear = years.length ? years[years.length - 1] : null;
     years.forEach(function (y) {
       var b = document.createElement('button');
       b.type = 'button';
       b.className = 'yearbar__year';
       b.dataset.year = String(y);
-      // 窄屏只保留整五年的标签(见 CSS ≤900px),其余仅刻度
-      if (y % 5 === 0 || y === years[0] || y === years[years.length - 1]) b.classList.add('is-major');
+      // 窄屏只保留首尾年份 + 距首尾至少隔 2 年的整五年标签(避免如 2025 与 2026、2014 与 2015 相邻压字)
+      var isEndpoint = (y === firstYear || y === lastYear);
+      var isSpacedFive = (y % 5 === 0) && (y - firstYear >= 2) && (lastYear - y >= 2);
+      if (isEndpoint || isSpacedFive) b.classList.add('is-major');
 
       var bar = document.createElement('span');
       bar.className = 'yearbar__bar';
@@ -92,13 +149,73 @@
       num.textContent = String(y);
       b.appendChild(bar);
       b.appendChild(num);
-      b.addEventListener('click', function () {
-        if (b.getAttribute('aria-disabled') === 'true') return;
-        onToggle(y);
+      b.addEventListener('click', function (e) {
+        if (b.getAttribute('aria-disabled') === 'true' && state.mode !== 'odyssey') return;
+        handleYearClick(y, e);
       });
       track.appendChild(b);
       ticks[y] = { el: b, bar: bar, num: num };
     });
+
+    /* ---- 月份细分轨道(足迹模式专用,选中单一年份时展开 1~12 月) ---- */
+    var monthsEl = document.createElement('div');
+    monthsEl.className = 'yearbar__months';
+    monthsEl.setAttribute('role', 'group');
+    monthsEl.setAttribute('aria-label', '按月份筛选足迹');
+    monthsEl.hidden = true;
+
+    var monthLabel = document.createElement('span');
+    monthLabel.className = 'yearbar__month-label';
+    monthsEl.appendChild(monthLabel);
+
+    var monthTrack = document.createElement('div');
+    monthTrack.className = 'yearbar__month-track';
+
+    function handleMonthClick(m) {
+      var r = state.odysseyRange;
+      if (r.startMonth === 1 && r.endMonth === 12) {
+        r.startMonth = m;
+        r.endMonth = m;
+      } else if (r.startMonth === r.endMonth) {
+        r.startMonth = Math.min(r.startMonth, m);
+        r.endMonth = Math.max(r.endMonth, m);
+      } else {
+        r.startMonth = m;
+        r.endMonth = m;
+      }
+      notifyOdysseyRange();
+      updateOdysseyUI();
+    }
+
+    var monthButtons = {};
+    for (var mi = 1; mi <= 12; mi++) {
+      (function (m) {
+        var mb = document.createElement('button');
+        mb.type = 'button';
+        mb.className = 'yearbar__month';
+        mb.dataset.month = String(m);
+        mb.textContent = m + '月';
+        mb.setAttribute('aria-label', m + '月');
+        mb.addEventListener('click', function () {
+          handleMonthClick(m);
+        });
+        monthTrack.appendChild(mb);
+        monthButtons[m] = mb;
+      })(mi);
+    }
+    monthsEl.appendChild(monthTrack);
+
+    var monthReset = document.createElement('button');
+    monthReset.type = 'button';
+    monthReset.className = 'yearbar__month-reset';
+    monthReset.textContent = '整年';
+    monthReset.addEventListener('click', function () {
+      state.odysseyRange.startMonth = 1;
+      state.odysseyRange.endMonth = 12;
+      notifyOdysseyRange();
+      updateOdysseyUI();
+    });
+    monthsEl.appendChild(monthReset);
 
     /* ---- 悬停/聚焦 tooltip(与 .map-tip 同观感,不新造一套视觉) ---- */
     var tip = document.createElement('div');
@@ -109,6 +226,7 @@
 
     root.appendChild(head);
     root.appendChild(track);
+    root.appendChild(monthsEl);
     root.appendChild(tip);
     host.appendChild(root);
 
@@ -150,9 +268,11 @@
     });
 
     track.addEventListener('pointerover', function (e) {
+      if (e.pointerType !== 'mouse') return;
       var b = tickFromEvent(e); if (b) showTip(Number(b.dataset.year));
     });
     track.addEventListener('pointermove', function (e) {
+      if (e.pointerType !== 'mouse') return;
       var b = tickFromEvent(e); if (b) showTip(Number(b.dataset.year));
     });
     track.addEventListener('pointerleave', hideTip);
@@ -161,7 +281,7 @@
       if (!b) return;
       var y = Number(b.dataset.year);
       if (rovingKey !== y) { rovingKey = y; rovingPinned = true; applyRoving(); }
-      showTip(y);
+      if (b.matches && b.matches(':focus-visible')) showTip(y);
     });
     track.addEventListener('focusout', hideTip);
     root.addEventListener('pointerleave', hideTip);
@@ -282,8 +402,106 @@
       applyRoving();
     }
 
+    function updateOdysseyUI() {
+      if (state.mode !== 'odyssey') return;
+      var r = state.odysseyRange;
+      if (!years.length) return;
+
+      // 范围文本
+      if (range) {
+        if (r.startYear === r.endYear) {
+          if (r.startMonth === 1 && r.endMonth === 12) {
+            range.textContent = r.startYear + ' 年全景';
+          } else if (r.startMonth === r.endMonth) {
+            range.textContent = r.startYear + '.' + pad2(r.startMonth);
+          } else {
+            range.textContent = r.startYear + '.' + pad2(r.startMonth) + '–' + r.startYear + '.' + pad2(r.endMonth);
+          }
+        } else {
+          range.textContent = r.startYear + '–' + r.endYear;
+        }
+      }
+
+      // 重置按钮高亮:如果非全量生涯,则高亮
+      if (reset) {
+        var isAllCareer = (r.startYear === years[0] && r.endYear === years[years.length - 1] && r.startMonth === 1 && r.endMonth === 12);
+        reset.setAttribute('aria-pressed', !isAllCareer ? 'true' : 'false');
+        reset.classList.toggle('is-active', !isAllCareer);
+      }
+
+      // 年份刻度范围高亮
+      years.forEach(function (y) {
+        var t = ticks[y];
+        if (!t) return;
+        var inRange = (y >= r.startYear && y <= r.endYear);
+        var isStart = (y === r.startYear);
+        var isEnd = (y === r.endYear);
+        var isSingle = (r.startYear === r.endYear && y === r.startYear);
+
+        t.el.classList.toggle('is-in-range', inRange);
+        t.el.classList.toggle('is-range-start', isStart);
+        t.el.classList.toggle('is-range-end', isEnd);
+        t.el.classList.toggle('is-selected', isSingle);
+        t.el.setAttribute('aria-pressed', inRange ? 'true' : 'false');
+      });
+
+      // 月份细分轨道显隐与高亮
+      if (r.startYear === r.endYear) {
+        monthsEl.hidden = false;
+        monthLabel.textContent = r.startYear + ' 年各月:';
+        for (var mi = 1; mi <= 12; mi++) {
+          var mb = monthButtons[mi];
+          if (!mb) continue;
+          var mInRange = (mi >= r.startMonth && mi <= r.endMonth);
+          var mIsStart = (mi === r.startMonth);
+          var mIsEnd = (mi === r.endMonth);
+          mb.classList.toggle('is-in-range', mInRange);
+          mb.classList.toggle('is-range-start', mIsStart);
+          mb.classList.toggle('is-range-end', mIsEnd);
+          mb.setAttribute('aria-pressed', mInRange ? 'true' : 'false');
+        }
+      } else {
+        monthsEl.hidden = true;
+      }
+    }
+
+    function setMode(mode) {
+      state.mode = mode;
+      if (mode === 'odyssey') {
+        updateOdysseyUI();
+      } else {
+        monthsEl.hidden = true;
+        years.forEach(function (y) {
+          var t = ticks[y];
+          if (!t) return;
+          t.el.classList.remove('is-in-range', 'is-range-start', 'is-range-end');
+        });
+        update();
+      }
+    }
+
+    function setOdysseyRange(r) {
+      if (r) {
+        if (r.startYear != null) state.odysseyRange.startYear = r.startYear;
+        if (r.endYear != null) state.odysseyRange.endYear = r.endYear;
+        if (r.startMonth != null) state.odysseyRange.startMonth = r.startMonth;
+        if (r.endMonth != null) state.odysseyRange.endMonth = r.endMonth;
+      }
+      if (state.mode === 'odyssey') updateOdysseyUI();
+    }
+
+    function getOdysseyRange() {
+      return Object.assign({}, state.odysseyRange);
+    }
+
     update({ summary: state.summary });
-    return { update: update, root: root };
+    return {
+      update: update,
+      setMode: setMode,
+      setOdysseyRange: setOdysseyRange,
+      getOdysseyRange: getOdysseyRange,
+      root: root
+    };
   }
 
   window.YearBar = { create: create };

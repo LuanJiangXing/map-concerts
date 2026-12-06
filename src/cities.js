@@ -11,6 +11,38 @@
 
 import { json, HttpError, checkRateLimit, clientIP } from './db.js';
 
+/** 地点待考哨兵坐标：兼容既有 NOT NULL 约束，严格位于地球合法经纬度范围之外 */
+export const UNKNOWN_COORD = 999;
+
+/** 年份待考哨兵值：兼容既有 INTEGER NOT NULL 约束，严格位于 1900-2100 之外 */
+export const UNKNOWN_YEAR = 0;
+
+/** 判断是否具备有效的演出年份（1900-2100 整数） */
+export function hasValidYear(y) {
+  if (y === '' || y == null) return false;
+  const n = Number(y);
+  return Number.isInteger(n) && n >= 1900 && n <= 2100;
+}
+
+/** 判断是否具备有效的城市名与地球经纬度坐标 */
+export function hasValidCoords(city, lat, lng) {
+  if (!String(city == null ? '' : city).trim()) return false;
+  if (lat === '' || lat == null || lng === '' || lng == null) return false;
+  const nLat = Number(lat);
+  const nLng = Number(lng);
+  return Number.isFinite(nLat) && Number.isFinite(nLng) &&
+    nLat >= -90 && nLat <= 90 && nLng >= -180 && nLng <= 180;
+}
+
+/** 对外 API 统一规范化地理与年份字段：地点待考返回 city:'', lat:null, lng:null；年份待考返回 year:null */
+export function normalizeGeoOut(row) {
+  const yearPatch = ('year' in row) ? { year: hasValidYear(row.year) ? Number(row.year) : null } : {};
+  if (hasValidCoords(row.city, row.lat, row.lng)) {
+    return { ...row, ...yearPatch, city: String(row.city).trim(), lat: Number(row.lat), lng: Number(row.lng) };
+  }
+  return { ...row, ...yearPatch, city: '', lat: null, lng: null };
+}
+
 /** 策展常用城市 → [纬度, 经度](WGS-84)。自 public/js/submit.js 硬编码常量平移,
  *  仅空表首建种子使用;坐标已被 admin 审核或人工核对,curated 优先于存量吸收。 */
 export const CURATED_CITIES = {
@@ -49,18 +81,17 @@ export async function seedCityCoords(env) {
   }
   await env.DB.prepare(
     `INSERT OR IGNORE INTO city_coords (city, lat, lng)
-     SELECT city, lat, lng FROM performances WHERE status = 'approved' AND is_deleted = 0`
+     SELECT city, lat, lng FROM performances
+     WHERE status = 'approved' AND is_deleted = 0 AND city != ''
+       AND lat >= -90 AND lat <= 90 AND lng >= -180 AND lng <= 180`
   ).run();
 }
 
-/** 审核通过写回:city 空或坐标非法(Number() 后非有限)→ no-op;INSERT OR IGNORE 已存在不覆盖。 */
+/** 审核通过写回:city 空或坐标非法(含地点待考哨兵 999)→ no-op;INSERT OR IGNORE 已存在不覆盖。 */
 export async function rememberCity(env, city, lat, lng) {
-  if (!city) return;
-  const nLat = Number(lat);
-  const nLng = Number(lng);
-  if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) return;
+  if (!hasValidCoords(city, lat, lng)) return;
   await env.DB.prepare('INSERT OR IGNORE INTO city_coords (city, lat, lng) VALUES (?,?,?)')
-    .bind(city, nLat, nLng).run();
+    .bind(String(city).trim(), Number(lat), Number(lng)).run();
 }
 
 /** GET /api/cities(公开,无鉴权无限流):全部城市坐标,按 city 排序。 */

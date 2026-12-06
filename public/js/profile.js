@@ -45,14 +45,17 @@
     // .perf-fav 自带 margin-left:auto,在 .list-card__head(flex)里自动靠右。
     var star = '<button type="button" class="perf-fav on" data-act="unfav"' +
       ' aria-pressed="true" aria-label="取消收藏" title="取消收藏">' +
-      '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 2l2.9 6.6 7.1.6-5.4 4.7 1.6 7-6.2-3.6-6.2 3.6 1.6-7L2 9.2l7.1-.6z"/></svg>' +
+      (window.Icons ? Icons.get('star') : '') +
       '</button>';
-    var shareBtn = '<button type="button" class="ghost-icon-btn fav-share-btn" data-act="share"' +
-      ' data-fav-id="' + Auth.esc(f.id) + '"' +
-      ' data-singer="' + Auth.esc(f.singer || '') + '"' +
-      ' aria-label="复制演出链接" title="复制演出链接">' +
-      (window.Icons ? Icons.get('share') : '分享') +
-      '</button>';
+    var shareBtn = window.Icons && Icons.buttonHtml
+      ? Icons.buttonHtml({
+          icon: 'share',
+          className: 'fav-share-btn',
+          title: '复制演出链接',
+          label: '复制演出链接',
+          attrs: { 'data-act': 'share', 'data-fav-id': f.id, 'data-singer': f.singer || '' }
+        })
+      : '';
     return '<div class="list-card" data-fav-id="' + Auth.esc(f.id) + '">' +
       '<div class="list-card__head">' +
         '<span class="badge type" data-type="' + Auth.esc(f.type || '演出') + '">' + Auth.esc(f.type || '演出') + '</span>' +
@@ -148,8 +151,7 @@
         Auth.request('DELETE', '/api/favorites', { performance_id: id }).then(function (res) {
           if (!res.ok) {
             btn.disabled = false;
-            if (window.AppDialog) AppDialog.alert(res.data.error || '取消失败', { title: '操作失败' });
-            else alert(res.data.error || '取消失败');
+            if (window.AppDialog) AppDialog.toast(res.data.error || '取消失败', { type: 'error' });
             return;
           }
           favsAll = favsAll.filter(function (f) { return String(f.id) !== String(id); });
@@ -172,12 +174,18 @@
     });
   }
 
-  /** 提交统计 → 账本(四格:待审 / 通过 / 驳回 / 总计),数据源不变 */
-  function renderStats(list) {
+  /** 提交统计 → 账本(四格:待审 / 通过 / 驳回 / 总计),支持轻量计数对象与旧数组格式 */
+  function renderStats(data) {
     var ledger = document.getElementById('stats-ledger');
     if (!ledger) return;
     var c = { pending: 0, approved: 0, rejected: 0 };
-    (list || []).forEach(function (p) { if (c[p.status] != null) c[p.status]++; });
+    if (Array.isArray(data)) {
+      data.forEach(function (p) { if (c[p.status] != null) c[p.status]++; });
+    } else if (data && typeof data === 'object') {
+      c.pending = Number(data.pending) || 0;
+      c.approved = Number(data.approved) || 0;
+      c.rejected = Number(data.rejected) || 0;
+    }
     var items = [
       ['待审核', c.pending], ['已通过', c.approved], ['已驳回', c.rejected],
       ['总计', c.pending + c.approved + c.rejected]
@@ -237,10 +245,12 @@
   }
 
   function showMsg(el, text, kind) {
-    if (!el) return;
-    el.textContent = text;
-    el.hidden = false;
-    el.className = 'profile-editor__msg' + (kind ? ' is-' + kind : '');
+    if (el) el.hidden = true;
+    if (!text) return;
+    if (window.AppDialog && AppDialog.toast) {
+      var t = kind === 'ok' ? 'success' : (kind === 'info' ? 'info' : 'error');
+      AppDialog.toast(text, { type: t });
+    }
   }
 
   /** POST /api/auth/avatar;成功返回落库值,失败显示错误并返回 null */
@@ -431,7 +441,7 @@
       if (favNext) favNext.addEventListener('click', function () { favPage += 1; renderFavs(); });
 
       loadFavs();
-      fetch('/api/my-submissions').then(function (r) { return r.json(); }).then(renderStats).catch(function () {});
+      fetch('/api/my-submissions?counts=1').then(function (r) { return r.json(); }).then(renderStats).catch(function () {});
 
       document.getElementById('pw-btn').addEventListener('click', function () {
         var oldPw = document.getElementById('pw-old').value;

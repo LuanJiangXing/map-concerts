@@ -25,78 +25,90 @@ export async function handleStats(request, env) {
   await requireAdminAuthed(request, env);
   if (request.method !== 'GET') return json({ error: 'method not allowed' }, 405);
 
-  // totals
-  const { results: totals } = await env.DB.prepare(
-    `SELECT
-       (SELECT COUNT(*) FROM performances WHERE is_deleted=0) AS total,
-       (SELECT COUNT(*) FROM performances WHERE status='approved' AND is_deleted=0) AS approved,
-       (SELECT COUNT(*) FROM performances WHERE status='pending'  AND is_deleted=0) AS pending,
-       (SELECT COUNT(*) FROM performances WHERE status='rejected' AND is_deleted=0) AS rejected,
-       (SELECT COUNT(*) FROM users) AS users,
-       (SELECT COUNT(*) FROM singers WHERE active=1) AS singers`
-  ).all();
-  const t = totals[0] || {};
+  // 读优化(v17): 合并 totals 中 4 次 performances 子查询为 1 次扫描,并批量下发只读统计查询
+  const [
+    perfTotalsRes,
+    metaCountsRes,
+    bySingerRes,
+    byYearRes,
+    byCityRes,
+    byTypeRes,
+    timelineRes,
+    reviewFlowRes,
+    topTagsRes,
+    reqStatusRes,
+    reqIntentRes,
+  ] = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT
+         COUNT(*) AS total,
+         SUM(CASE WHEN status='approved' THEN 1 ELSE 0 END) AS approved,
+         SUM(CASE WHEN status='pending'  THEN 1 ELSE 0 END) AS pending,
+         SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) AS rejected
+       FROM performances WHERE is_deleted=0`
+    ),
+    env.DB.prepare(
+      `SELECT
+         (SELECT COUNT(*) FROM users) AS users,
+         (SELECT COUNT(*) FROM singers WHERE active=1) AS singers`
+    ),
+    env.DB.prepare(
+      `SELECT s.id, s.name_zh,
+         SUM(CASE WHEN p.status='approved' THEN 1 ELSE 0 END) AS approved,
+         SUM(CASE WHEN p.status='pending'  THEN 1 ELSE 0 END) AS pending,
+         COUNT(p.id) AS total
+       FROM singers s LEFT JOIN performances p ON p.singer=s.id AND p.is_deleted=0
+       GROUP BY s.id ORDER BY s.sort_order, s.id`
+    ),
+    env.DB.prepare(
+      `SELECT year, COUNT(*) AS count FROM performances WHERE status='approved' AND is_deleted=0 AND year >= 1900 AND year <= 2100 GROUP BY year ORDER BY year DESC`
+    ),
+    env.DB.prepare(
+      `SELECT city, COUNT(*) AS count FROM performances WHERE status='approved' AND is_deleted=0 AND city != '' GROUP BY city ORDER BY count DESC LIMIT 10`
+    ),
+    env.DB.prepare(
+      `SELECT type, COUNT(*) AS count FROM performances WHERE status='approved' AND is_deleted=0 GROUP BY type ORDER BY count DESC`
+    ),
+    env.DB.prepare(
+      `SELECT date(created_at) AS d,
+         SUM(CASE WHEN status='approved' THEN 1 ELSE 0 END) AS approved,
+         SUM(CASE WHEN status='pending'  THEN 1 ELSE 0 END) AS pending,
+         SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) AS rejected
+       FROM performances WHERE is_deleted=0 AND created_at >= datetime('now','-29 days')
+       GROUP BY d ORDER BY d`
+    ),
+    env.DB.prepare(
+      `SELECT date(reviewed_at) AS d,
+         SUM(CASE WHEN status='approved' THEN 1 ELSE 0 END) AS approved,
+         SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) AS rejected
+       FROM performances WHERE is_deleted=0 AND reviewed_at IS NOT NULL AND reviewed_at >= datetime('now','-29 days')
+       GROUP BY d ORDER BY d`
+    ),
+    env.DB.prepare(
+      `SELECT t.name, c.name AS category, COUNT(pt.performance_id) AS count
+       FROM performance_tags pt
+       JOIN tags t ON t.id = pt.tag_id
+       JOIN tag_categories c ON c.id = t.category_id
+       JOIN performances p ON p.id = pt.performance_id AND p.status='approved' AND p.is_deleted=0
+       WHERE t.status='approved' AND c.status='approved'
+       GROUP BY pt.tag_id ORDER BY count DESC LIMIT 10`
+    ),
+    env.DB.prepare('SELECT status, COUNT(*) AS count FROM singer_requests GROUP BY status'),
+    env.DB.prepare('SELECT meta_intent, COUNT(*) AS count FROM singer_requests GROUP BY meta_intent'),
+  ]);
 
-  // by_singer(全部非删;含 rejected 于 total)
-  const { results: bySinger } = await env.DB.prepare(
-    `SELECT s.id, s.name_zh,
-       SUM(CASE WHEN p.status='approved' THEN 1 ELSE 0 END) AS approved,
-       SUM(CASE WHEN p.status='pending'  THEN 1 ELSE 0 END) AS pending,
-       COUNT(p.id) AS total
-     FROM singers s LEFT JOIN performances p ON p.singer=s.id AND p.is_deleted=0
-     GROUP BY s.id ORDER BY s.sort_order, s.id`
-  ).all();
-
-  // by_year / by_city / by_type(仅 approved)
-  const { results: byYear } = await env.DB.prepare(
-    `SELECT year, COUNT(*) AS count FROM performances WHERE status='approved' AND is_deleted=0 GROUP BY year ORDER BY year DESC`
-  ).all();
-  const { results: byCity } = await env.DB.prepare(
-    `SELECT city, COUNT(*) AS count FROM performances WHERE status='approved' AND is_deleted=0 GROUP BY city ORDER BY count DESC LIMIT 10`
-  ).all();
-  const { results: byType } = await env.DB.prepare(
-    `SELECT type, COUNT(*) AS count FROM performances WHERE status='approved' AND is_deleted=0 GROUP BY type ORDER BY count DESC`
-  ).all();
-
-  // timeline(近 30 天按 created_at)
-  const { results: timeline } = await env.DB.prepare(
-    `SELECT date(created_at) AS d,
-       SUM(CASE WHEN status='approved' THEN 1 ELSE 0 END) AS approved,
-       SUM(CASE WHEN status='pending'  THEN 1 ELSE 0 END) AS pending,
-       SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) AS rejected
-     FROM performances WHERE is_deleted=0 AND created_at >= datetime('now','-29 days')
-     GROUP BY d ORDER BY d`
-  ).all();
-
-  // review_flow(近 30 天按 reviewed_at,通过/驳回)
-  const { results: reviewFlow } = await env.DB.prepare(
-    `SELECT date(reviewed_at) AS d,
-       SUM(CASE WHEN status='approved' THEN 1 ELSE 0 END) AS approved,
-       SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) AS rejected
-     FROM performances WHERE is_deleted=0 AND reviewed_at IS NOT NULL AND reviewed_at >= datetime('now','-29 days')
-     GROUP BY d ORDER BY d`
-  ).all();
-
-  // (top_contributors / user_registrations 与用户相关,已移入 /api/witness?action=stats 的
-  //  访问分析;此处仅保留内容口径分布)
-  // top_tags(仅 approved 演出上的 approved 标签)
-  const { results: topTags } = await env.DB.prepare(
-    `SELECT t.name, c.name AS category, COUNT(pt.performance_id) AS count
-     FROM performance_tags pt
-     JOIN tags t ON t.id = pt.tag_id
-     JOIN tag_categories c ON c.id = t.category_id
-     JOIN performances p ON p.id = pt.performance_id AND p.status='approved' AND p.is_deleted=0
-     WHERE t.status='approved' AND c.status='approved'
-     GROUP BY pt.tag_id ORDER BY count DESC LIMIT 10`
-  ).all();
-
-  // singer_requests:status 计数 + meta_intent 计数 → 聚合对象
-  const { results: reqStatus } = await env.DB.prepare(
-    'SELECT status, COUNT(*) AS count FROM singer_requests GROUP BY status'
-  ).all();
-  const { results: reqIntent } = await env.DB.prepare(
-    'SELECT meta_intent, COUNT(*) AS count FROM singer_requests GROUP BY meta_intent'
-  ).all();
+  const pt = (perfTotalsRes.results && perfTotalsRes.results[0]) || {};
+  const mc = (metaCountsRes.results && metaCountsRes.results[0]) || {};
+  const t = { ...pt, ...mc };
+  const bySinger = bySingerRes.results || [];
+  const byYear = byYearRes.results || [];
+  const byCity = byCityRes.results || [];
+  const byType = byTypeRes.results || [];
+  const timeline = timelineRes.results || [];
+  const reviewFlow = reviewFlowRes.results || [];
+  const topTags = topTagsRes.results || [];
+  const reqStatus = reqStatusRes.results || [];
+  const reqIntent = reqIntentRes.results || [];
   const singerRequests = { pending: 0, approved: 0, rejected: 0, provide: 0, want: 0 };
   for (const r of reqStatus) singerRequests[r.status] = num(r.count);
   for (const r of reqIntent) singerRequests[r.meta_intent] = num(r.count);

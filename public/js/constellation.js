@@ -590,27 +590,36 @@
     ctx.fillStyle = isHover ? colors.accent : colors.text;
     ctx.fillText(n.countText, x, countY);
 
-    // 7. 悬浮时展示浮动气泡 (主贡献歌手名与场次)
-    if (isHover && n.topSingers && n.topSingers.length > 0) {
-      var tipText = n.topSingers.map(function (s) {
-        return s.name + (s.count ? ' ' + s.count + '场' : '');
-      }).join(' · ');
-      ctx.font = '600 12px ' + FONT_STACK;
-      var tipW = ctx.measureText(tipText).width + 16;
-      var tipH = 22;
-      var tipY = countY + n.countSize + 6;
-      ctx.beginPath();
-      ctx.roundRect ? ctx.roundRect(x - tipW / 2, tipY, tipW, tipH, 11) : ctx.rect(x - tipW / 2, tipY, tipW, tipH);
-      ctx.fillStyle = colors.pillBg;
-      ctx.fill();
-      ctx.strokeStyle = colors.accent;
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
+    // 7. 悬浮时展示浮动气泡 (首发/修订细分 + 主贡献歌手名)
+    if (isHover) {
+      var tipParts = [];
+      if (n.c && (n.c.submit_count || n.c.edit_count)) {
+        tipParts.push('首发 ' + (n.c.submit_count || 0) + ' · 修订 ' + (n.c.edit_count || 0));
+      }
+      if (n.topSingers && n.topSingers.length > 0) {
+        tipParts.push(n.topSingers.map(function (s) {
+          return s.name + (s.count ? ' ' + s.count + '场' : '');
+        }).join(' · '));
+      }
+      var tipText = tipParts.join(' | ');
+      if (tipText) {
+        ctx.font = '600 12px ' + FONT_STACK;
+        var tipW = ctx.measureText(tipText).width + 16;
+        var tipH = 22;
+        var tipY = countY + n.countSize + 6;
+        ctx.beginPath();
+        ctx.roundRect ? ctx.roundRect(x - tipW / 2, tipY, tipW, tipH, 11) : ctx.rect(x - tipW / 2, tipY, tipW, tipH);
+        ctx.fillStyle = colors.pillBg;
+        ctx.fill();
+        ctx.strokeStyle = colors.accent;
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
 
-      ctx.fillStyle = colors.accent;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(tipText, x, tipY + tipH / 2);
+        ctx.fillStyle = colors.accent;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(tipText, x, tipY + tipH / 2);
+      }
     }
 
     ctx.restore();

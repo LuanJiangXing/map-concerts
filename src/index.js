@@ -18,39 +18,21 @@ import { handleVideoMeta, handleMissingVideoMeta } from './video-meta.js';
 import { handleStats } from './stats.js';
 import { handleContributors } from './contributors.js';
 import { handleReactions } from './reactions.js';
+import { handleComments } from './comments.js';
 import { handleFavorites } from './favorites.js';
 import { handlePortraitUpload, servePortraitImage } from './uploads.js';
 import { handlePageview } from './pageview.js';
+import { handleTodayInHistory } from './today-in-history.js';
+import { handleCreateIssue } from './issues.js';
+import {
+  PUBLIC_CACHE_TTL,
+  SESSION_SENSITIVE_ENDPOINTS,
+  buildCacheKey,
+  buildCacheControl,
+  purgePublicCacheForWrite,
+} from './cache.js';
 
 let schemaReady = false;
-
-/* ---------- 匿名公开读的边缘缓存(Cache API) ----------
- * 公开 GET 端点的高频读(每次歌手页加载 = 5 个 /api 请求)走 caches.default:
- * 命中即零 D1,返回同构响应 —— 把 D1 行读配额与首屏时延一起压掉(见 analysis 结论)。
- *
- * 触发条件(全部满足才查/存,否则原逻辑直通):
- *   - pathname 命中白名单(method GET 且带 query 也算,键=完整 URL,天然区分 ?singer=/年份)
- *   - 无 sid 会话 cookie:登录请求的 /api/performances 带 mine/favorited 会话态、
- *     /api/reactions 带 mine,必须走原逻辑,绝不可用匿名快照顶替(会丢/错会话字段);
- *     csrf/admin_key 不改公开读响应体,不算登录
- *   - 响应 200 且无 Set-Cookie(防把会话副作用缓存进去)
- *
- * 存储对象带 max-age 与 s-maxage(=TTL)供 CF Cache API 定寿命(实测 CF 命中时会把
- * max-age 回填成自身缺省 14400,故浏览器侧缓存寿命必须在【命中直出】时覆写,见下)。
- * 登录请求与写响应无 Cache-Control(浏览器不缓存)。部署验证带 ?cb=/?probe= 会生成
- * 不同键 → 恒绕过。 */
-const PUBLIC_CACHE_TTL = {
-  '/api/performances': 180, // 歌手页主数据(3 分钟;含收藏态除外)
-  '/api/tags': 180,
-  '/api/singers': 300,      // 首页卡片 + 歌手页 meta(变更低频)
-  '/api/contributors': 300, // 首页现场统计与星图贡献者
-  '/api/cities': 300,       // 城市坐标库(审核通过才自增长)
-  '/api/reactions': 60,     // 公开计数(弹窗预取;会话 mine 除外)
-  '/api/video-meta': 180,   // 提交页「解析」结果(重复解析不再打上游/D1)
-};
-
-/** 包含会话私有字段(mine/favorited)的端点:仅未登录(无 sid)走快照;其余公共端点对所有人均可走边缘缓存 */
-const SESSION_SENSITIVE_ENDPOINTS = new Set(['/api/performances', '/api/reactions']);
 
 /** 安全响应头:所有响应统一追加;CSP 与内联 SVG 地图 / 404 页内联 style 兼容;
  * img-src 含 https: 以显示歌手外链大头照(portrait URL,用户决策,见 spec/backend/security.md) */
@@ -58,15 +40,29 @@ const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
   'Content-Security-Policy':
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
     "img-src 'self' data: https:; connect-src 'self'; font-src 'self'; " +
     "object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
 };
+function appendVary(headers, value) {
+  const existing = headers.get('vary');
+  if (!existing) {
+    headers.set('Vary', value);
+    return;
+  }
+  const parts = existing.split(',').map((s) => s.trim().toLowerCase());
+  if (!parts.includes(value.toLowerCase())) {
+    headers.set('Vary', existing + ', ' + value);
+  }
+}
 function withSecurityHeaders(res, request) {
   const headers = new Headers(res.headers);
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v);
-  if (request.url.startsWith('https://')) headers.set('Strict-Transport-Security', 'max-age=31536000');
+  if (request.url.startsWith('https://')) {
+    headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
@@ -80,61 +76,120 @@ export default {
         await ensureSchema(env);
         schemaReady = true;
       }
-      // 回收站 + 限流表滚动清理(geoguide 模式:非 GET 写请求顺带执行,无独立定时器)。失败不影响主流程。
-      if (url.pathname.startsWith('/api/') && request.method !== 'GET') {
-        try { await cleanupTrash(env); } catch (e) { /* ignore */ }
-        try { await cleanupRateLimits(env); } catch (e) { /* ignore */ }
-      }
       // 公开读边缘缓存:纯公共静态端点(singers/tags/cities/video-meta)无会话态,对所有人(含登录用户)统一走边缘缓存;
-      // 仅包含 mine/favorited 私有状态的端点在携带 sid cookie 时才直通 D1 计算。
+      // 仅包含 mine/favorited 私有状态的端点在携带 sid cookie 时才直通 D1 计算;带 ?admin 参数的一律不走缓存。
       const canCache = typeof caches !== 'undefined' && !!ctx && typeof ctx.waitUntil === 'function';
       const cacheTtl = canCache ? PUBLIC_CACHE_TTL[url.pathname] : undefined;
       const isSessionSensitive = SESSION_SENSITIVE_ENDPOINTS.has(url.pathname);
       const hasSid = /(?:^|;\s*)sid=/.test(request.headers.get('cookie') || '');
-      const isCacheable = cacheTtl != null && request.method === 'GET' && (!isSessionSensitive || !hasSid);
+      const isCacheable =
+        cacheTtl != null &&
+        request.method === 'GET' &&
+        !url.searchParams.has('admin') &&
+        (!isSessionSensitive || !hasSid);
 
-      // cacheKey 命中时返回、未命中时写缓存都用同一把;声明在外层避免块作用域逃逸(ReferenceError)。
-      const cacheKey = isCacheable ? new Request(url.toString(), { method: 'GET' }) : null;
+      // cacheKey 命中时返回、未命中时写缓存都用同一把(规范化查询参数顺序);声明在外层避免块作用域逃逸。
+      const cacheKey = isCacheable ? buildCacheKey(url) : null;
       if (isCacheable) {
         const hit = await caches.default.match(cacheKey);
         if (hit) {
           // CF Cache API 命中直出:下发客户端短缓存 + SWR(stale-while-revalidate),
           // 保证无论公共端点还是未登录演出数据,预热(prefetch)后在浏览器内存均可 0ms 秒开！
           const hh = new Headers(hit.headers);
-          const clientMaxAge = isSessionSensitive ? 60 : 120;
-          hh.set('Cache-Control', 'public, max-age=' + clientMaxAge + ', s-maxage=' + cacheTtl + ', stale-while-revalidate=300');
+          hh.set('Cache-Control', buildCacheControl(cacheTtl, isSessionSensitive));
+          if (isSessionSensitive) appendVary(hh, 'Cookie');
           return withSecurityHeaders(
             new Response(hit.body, { status: hit.status, statusText: hit.statusText, headers: hh }),
             request
           );
         }
       }
-      const res = withSecurityHeaders(await route(request, env, url), request);
-      // 只有真正落库/生成的 200 无 Set-Cookie 响应才写缓存;失败/4xx 概不缓存(防上游故障被缓存)。
-      if (isCacheable && res.status === 200 && !res.headers.get('set-cookie')) {
+      const res = withSecurityHeaders(await route(request, env, url, ctx), request);
+      // 写请求 2xx 后异步处理:
+      //   1) 精准清除当前 POP 关联公开缓存键(操作者立即可见最新状态);
+      //   2) 按概率滚动清理过期回收站 + 限流表。
+      if (
+        url.pathname.startsWith('/api/') &&
+        request.method !== 'GET' &&
+        res.status >= 200 && res.status < 300 &&
+        ctx && typeof ctx.waitUntil === 'function'
+      ) {
+        const resClone = res.clone();
+        ctx.waitUntil((async () => {
+          const meta = {};
+          const perfTagMatch = url.pathname.match(/^\/api\/performances\/([^/]+)\/tags$/);
+          const revMatch = url.pathname.match(/^\/api\/review\/([^/]+)/);
+          const subMatch = url.pathname.match(/^\/api\/submissions\/([^/]+)/);
+          if (perfTagMatch) meta.perfId = decodeURIComponent(perfTagMatch[1]);
+          else if (revMatch && revMatch[1] !== 'counts' && revMatch[1] !== 'issues') meta.perfId = decodeURIComponent(revMatch[1]);
+          else if (subMatch) meta.perfId = decodeURIComponent(subMatch[1]);
+          try {
+            const ct = resClone.headers.get('content-type') || '';
+            if (ct.includes('application/json')) {
+              const data = await resClone.json();
+              if (data && typeof data === 'object') {
+                if (!meta.perfId && typeof data.id === 'string') meta.perfId = data.id;
+                if (!meta.perfId && data.comment && typeof data.comment.performance_id === 'string') {
+                  meta.perfId = data.comment.performance_id;
+                }
+                if (typeof data.singer === 'string') meta.singer = data.singer;
+                if (typeof data.singer_id === 'string') meta.singer = data.singer_id;
+              }
+            }
+          } catch { /* ignore non-json body */ }
+          await purgePublicCacheForWrite(env, url.origin, url.pathname, meta);
+        })().catch(() => {}));
+        if (Math.random() < 0.05) {
+          ctx.waitUntil(Promise.allSettled([cleanupTrash(env), cleanupRateLimits(env)]));
+        }
+      }
+      // 只有真正落库/生成的 200 无 Set-Cookie 且非 private/no-store 的响应才写缓存;失败/4xx 概不缓存(防上游故障被缓存)。
+      const resCc = (res.headers.get('cache-control') || '').toLowerCase();
+      const canStore =
+        isCacheable &&
+        res.status === 200 &&
+        !res.headers.get('set-cookie') &&
+        !/\b(private|no-store)\b/.test(resCc);
+      if (canStore) {
         const h = new Headers(res.headers);
-        const clientMaxAge = isSessionSensitive ? 60 : 120;
-        h.set('Cache-Control', 'public, max-age=' + clientMaxAge + ', s-maxage=' + cacheTtl + ', stale-while-revalidate=300');
+        h.set('Cache-Control', buildCacheControl(cacheTtl, isSessionSensitive));
+        if (isSessionSensitive) appendVary(h, 'Cookie');
         const store = new Response(res.clone().body, { status: res.status, statusText: res.statusText, headers: h });
         ctx.waitUntil(caches.default.put(cacheKey, store).catch((e) => {
           console.error('public cache put error:', e && e.message || e);
         }));
+        return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+      }
+      const outHeaders = new Headers(res.headers);
+      let mutated = false;
+      if (url.pathname.startsWith('/api/') && !outHeaders.has('cache-control')) {
+        outHeaders.set('Cache-Control', 'private, no-store');
+        mutated = true;
+      }
+      if (isSessionSensitive) {
+        appendVary(outHeaders, 'Cookie');
+        mutated = true;
+      }
+      if (mutated) {
+        return new Response(res.body, { status: res.status, statusText: res.statusText, headers: outHeaders });
       }
       return res;
     } catch (err) {
-      if (err instanceof HttpError) return withSecurityHeaders(json({ error: err.message }, err.status), request);
+      const errHeaders = url.pathname.startsWith('/api/') ? { 'Cache-Control': 'private, no-store' } : {};
+      if (err instanceof HttpError) return withSecurityHeaders(json({ error: err.message }, err.status, errHeaders), request);
       console.error('worker error:', err && err.stack || err);
-      return withSecurityHeaders(json({ error: '服务器错误' }, 500), request);
+      return withSecurityHeaders(json({ error: '服务器错误' }, 500, errHeaders), request);
     }
   }
 };
 
-async function route(request, env, url) {
+async function route(request, env, url, ctx) {
   const { pathname } = url;
 
   if (pathname.startsWith('/api/')) {
-    if (pathname === '/api/performances') return handlePerformances(request, env, url);
+    if (pathname === '/api/performances') return handlePerformances(request, env, url, ctx);
     if (pathname === '/api/reactions') return handleReactions(request, env, url);
+    if (pathname === '/api/comments' || pathname.startsWith('/api/comments/')) return handleComments(request, env, url);
     if (pathname === '/api/favorites') return handleFavorites(request, env, url);
     if (pathname === '/api/singers' || pathname.startsWith('/api/singers/')) return handleSingers(request, env, url);
     if (pathname === '/api/singer-requests' || pathname.startsWith('/api/singer-requests/')) return handleSingerRequests(request, env, url);
@@ -144,12 +199,14 @@ async function route(request, env, url) {
     if (pathname === '/api/contributors') return handleContributors(request, env, url);
     // 埋点/访问分析对外路径用 /api/witness 而非 pageview:浏览器广告/跟踪拦截器会拦
     // 路径含 pageview 的同源请求(ERR_BLOCKED_BY_CLIENT,review 访问分析一度全部加载失败)。
-    if (pathname === '/api/witness') return handlePageview(request, env, url);
+    if (pathname === '/api/witness') return handlePageview(request, env, url, ctx);
     if (pathname === '/api/uploads/portrait' && request.method === 'POST') return handlePortraitUpload(request, env);
     if (pathname === '/api/cities') return handleCities(request, env);
+    if (pathname === '/api/today-in-history') return handleTodayInHistory(request, env, url);
     if (pathname === '/api/geocode') return handleGeocode(request, env, url);
     if (pathname === '/api/video-meta/missing') return handleMissingVideoMeta(request, env, url);
     if (pathname === '/api/video-meta') return handleVideoMeta(request, env, url);
+    if (pathname === '/api/issues' && request.method === 'POST') return handleCreateIssue(request, env);
     const perfTags = pathname.match(/^\/api\/performances\/([^/]+)\/tags$/);
     if (perfTags && request.method === 'PATCH') return handlePerfTags(request, env, url, perfTags[1]);
     if (pathname.startsWith('/api/auth')) return handleAuth(request, env, url);

@@ -70,7 +70,7 @@ async function handleStats(request, env, url) {
     'SELECT COUNT(*) AS total FROM page_views pv' + where
   ).all();
   const { results: today } = await env.DB.prepare(
-    "SELECT COUNT(*) AS n FROM page_views WHERE date(created_at) = date('now')"
+    "SELECT COUNT(*) AS n FROM page_views WHERE created_at >= date('now') || ' 00:00:00'"
   ).all();
   const { results: act } = await env.DB.prepare(
     'SELECT COUNT(DISTINCT user_id) AS n FROM page_views pv WHERE pv.user_id IS NOT NULL' + andWhere
@@ -142,11 +142,15 @@ async function handleStats(request, env, url) {
   });
 }
 
-export async function handlePageview(request, env, url) {
+export async function handlePageview(request, env, url, ctx) {
   const action = url.searchParams.get('action');
   if (action === 'stats') return handleStats(request, env, url);
   if (request.method !== 'POST' && request.method !== 'GET') {
     return json({ error: 'method not allowed' }, 405);
+  }
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(recordView(request, env, url));
+    return new Response(null, { status: 204 });
   }
   return recordView(request, env, url);
 }

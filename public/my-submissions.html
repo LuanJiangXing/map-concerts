@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="dark">
 <title>我的提交 · 现场档案馆</title>
 <link rel="icon" href="/favicon.svg">
 <script src="/js/boot.js"></script>
@@ -14,8 +15,9 @@
 <nav class="topnav"><div class="wrap">
   <a class="topnav__brand" href="/">现场档案馆</a>
   <span class="topnav__links">
-    <a href="/submit">提交演出</a>
-    <a href="/my-submissions">我的提交</a>
+    <a href="/#recent-updates">最新收录</a>
+    <a href="/submit" data-auth-only>提交演出</a>
+    <a href="/my-submissions" data-auth-only>我的提交</a>
     <span id="auth-link"></span>
     <button type="button" id="theme-toggle" class="theme-toggle" aria-label="切换到日间主题" aria-pressed="false" title="切换到日间主题"><svg class="theme-toggle__sun" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg><svg class="theme-toggle__moon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></button>
   </span>
@@ -24,7 +26,7 @@
 
 <main class="wrap page">
   <h2 class="page-title">我的提交</h2>
-  <p class="page-hint">待审核/已驳回可编辑,已通过可"建议修改";任何状态都可删除(进回收站,7 天内可恢复或彻底删,逾期自动清除)。</p>
+  <p class="page-hint">待审核/已驳回可直接编辑，已通过可提交修改；任何状态均可删除（进回收站，7 天内可恢复或彻底删除，逾期自动清除）。</p>
   <div id="auth-gate"></div>
 
   <div id="mine-controls" hidden>
@@ -82,11 +84,11 @@
   <div id="mine-list" hidden></div>
 </main>
 
-<script src="/js/auth.js"></script>
-<script src="/js/icons.js"></script>
-<script src="/js/dialog.js"></script>
-<script src="/js/my-submissions.js"></script>
-<script src="/js/analytics.js"></script>
-<script src="/js/theme.js"></script>
+<script defer src="/js/auth.js"></script>
+<script defer src="/js/icons.js"></script>
+<script defer src="/js/dialog.js"></script>
+<script defer src="/js/my-submissions.js"></script>
+<script defer src="/js/analytics.js"></script>
+<script defer src="/js/theme.js"></script>
 </body>
 </html>

@@ -80,16 +80,22 @@
     var st = isTrash ? 'trash' : (p.status || 'pending');
     var label = isTrash ? '回收站' : (STATUS[p.status] || p.status);
     if (p.is_draft) label += ' · 草稿';
+    else if (p.is_editor) label += ' · 修订';
     return '<div class="card-corner card-corner--' + Auth.esc(st) + '" role="img" title="' + Auth.esc(label) + '" aria-label="' + Auth.esc(label) + '"></div>';
   }
 
   function metaLine(p) {
-    var singer = singerMap[p.singer]
-      ? '<span class="mine-card__singer">' + Auth.esc(singerMap[p.singer]) + '</span> · '
-      : '';
-    var geo = Auth.esc(p.city) + (p.venue ? ' · ' + Auth.esc(p.venue) : '');
-    var typeBadge = p.type ? ' <span class="badge-type" data-type="' + Auth.esc(p.type) + '">' + Auth.esc(p.type) + '</span>' : '';
-    return singer + geo + typeBadge;
+    var parts = [];
+    if (singerMap[p.singer]) {
+      parts.push('<span class="mine-card__singer">' + Auth.esc(singerMap[p.singer]) + '</span>');
+    }
+    var geo = Auth.esc(p.city || '地点待考') + (p.venue ? ' · ' + Auth.esc(p.venue) : '');
+    if (geo) parts.push(geo);
+    if (p.type) parts.push('<span class="badge-type" data-type="' + Auth.esc(p.type) + '">' + Auth.esc(p.type) + '</span>');
+    if (p.is_editor && p.submitted_by) {
+      parts.push('<span class="mine-card__orig-author" title="首位提交创建者">首发 @' + Auth.esc(p.submitted_by) + '</span>');
+    }
+    return parts.join(' · ');
   }
 
   function deleteConfirmText(p) {
@@ -99,7 +105,8 @@
 
   function linkHtml(p) {
     return (p.links || []).map(function (l) {
-      return '<a class="mini-link" href="' + Auth.esc(l.url) + '" target="_blank" rel="noopener noreferrer">' + Auth.esc(l.label) + '</a>';
+      var href = Auth.safeHttpUrl ? Auth.safeHttpUrl(l.url) : '';
+      return '<a class="mini-link" href="' + Auth.esc(href) + '" target="_blank" rel="noopener noreferrer">' + Auth.esc(l.label) + '</a>';
     }).join('');
   }
 
@@ -111,35 +118,32 @@
       ? '/submit?draft=' + encodeURIComponent(p.id)
       : '/submit?edit=' + encodeURIComponent(p.id);
     var editLabel = p.status === 'approved' ? '修改' : '编辑';
+    var roleBadge = p.is_editor
+      ? '<span class="list-card__meta-tag list-card__meta-tag--editor" title="参与修改并通过">参与修订</span>'
+      : (p.is_draft
+          ? '<span class="list-card__meta-tag">修改版</span>'
+          : '<span class="list-card__meta-tag list-card__meta-tag--author" title="首位提交创建">首发创建</span>');
     card.innerHTML =
       cornerHtml(p, false) +
       '<div class="list-card__title-row">' +
         '<div class="list-card__title" title="' + Auth.esc(p.title) + '">' +
-          Auth.esc(p.title) +
-          (p.is_draft ? ' <span class="list-card__meta-tag">修改版</span>' : '') +
+          Auth.esc(p.title) + ' ' + roleBadge +
         '</div>' +
-        '<span class="list-card__year">' + Auth.esc(p.year) + '</span>' +
+        '<span class="list-card__year">' + Auth.esc(p.year || '年份待考') + '</span>' +
       '</div>' +
       '<div class="list-card__meta">' + metaLine(p) + '</div>' +
       songsSection(p) +
       (p.reject_reason ? '<div class="list-card__reject">驳回原因:' + Auth.esc(p.reject_reason) + '</div>' : '') +
       (linkHtml(p) ? '<div class="list-card__links">' + linkHtml(p) + '</div>' : '') +
       '<div class="list-card__actions">' +
-        (p.status === 'approved' || p.edit_target_id ? (
-          '<button type="button" class="ghost-icon-btn" data-act="share" title="复制演出链接" aria-label="复制演出链接">' +
-            (window.Icons ? Icons.get('share') : '分享') +
-          '</button> '
-        ) : (
-          '<button type="button" class="ghost-icon-btn" data-act="share-pending" title="审核通过后可公开分享" aria-label="审核通过后可公开分享" style="opacity:0.4;">' +
-            (window.Icons ? Icons.get('share') : '分享') +
-          '</button> '
-        )) +
-        '<a class="ghost-icon-btn" href="' + Auth.esc(editHref) + '" title="' + Auth.esc(editLabel) + '" aria-label="' + Auth.esc(editLabel) + '">' +
-          (window.Icons ? Icons.get('edit') : Auth.esc(editLabel)) +
-        '</a> ' +
-        '<button type="button" class="ghost-icon-btn ghost-icon-btn--danger" data-act="del" title="删除(进入回收站)" aria-label="删除">' +
-          (window.Icons ? Icons.get('delete') : '删除') +
-        '</button>' +
+        (window.Icons && Icons.buttonHtml ? (
+          (p.status === 'approved' || p.edit_target_id
+            ? Icons.buttonHtml({ icon: 'share', title: '复制演出链接', label: '复制演出链接', attrs: { 'data-act': 'share' } })
+            : Icons.buttonHtml({ icon: 'share', variant: 'disabled', title: '审核通过后可公开分享', label: '审核通过后可公开分享', attrs: { 'data-act': 'share-pending' } })
+          ) + ' ' +
+          Icons.buttonHtml({ icon: 'edit', href: editHref, title: editLabel, label: editLabel }) +
+          (!p.is_editor ? ' ' + Icons.buttonHtml({ icon: 'delete', variant: 'danger', title: '删除(进入回收站)', label: '删除', attrs: { 'data-act': 'del' } }) : '')
+        ) : '') +
       '</div>';
     box.appendChild(card);
 
@@ -166,41 +170,36 @@
       });
     }
 
-    card.querySelector('[data-act="del"]').addEventListener('click', function () {
-      var txt = deleteConfirmText(p);
-      var doDel = function () {
-        Auth.request('DELETE', '/api/submissions/' + encodeURIComponent(p.id)).then(function (r) {
-          if (r.ok) {
-            if (window.AppDialog) AppDialog.toast('已移入回收站 (保留7天)', { type: 'info' });
-            load();
-          } else {
-            if (window.AppDialog) AppDialog.alert(r.data.error || '删除失败', { title: '操作失败' });
-            else alert(r.data.error || '删除失败');
-          }
-        });
-      };
-      if (window.AppDialog) {
-        AppDialog.confirm({
-          title: '移入回收站',
-          message: txt,
-          confirmText: '移入回收站',
-          danger: true
-        }).then(function (ok) {
-          if (ok) doDel();
-        });
-      } else {
-        if (confirm(txt)) doDel();
-      }
-    });
+    var delBtn = card.querySelector('[data-act="del"]');
+    if (delBtn) {
+      delBtn.addEventListener('click', function () {
+        var txt = deleteConfirmText(p);
+        var doDel = function () {
+          Auth.request('DELETE', '/api/submissions/' + encodeURIComponent(p.id)).then(function (r) {
+            if (r.ok) {
+              if (window.AppDialog) AppDialog.toast('已移入回收站 (保留7天)', { type: 'info' });
+              load();
+            } else if (window.AppDialog) {
+              AppDialog.toast(r.data.error || '删除失败', { type: 'error' });
+            }
+          });
+        };
+        if (window.AppDialog) {
+          AppDialog.confirm({
+            message: txt,
+            confirmText: '移入回收站',
+            danger: true
+          }).then(function (ok) {
+            if (ok) doDel();
+          });
+        }
+      });
+    }
   }
 
   /** 本地化 'YYYY-MM-DD HH:MM:SS'(UTC) → 'YYYY-MM-DD HH:mm'(本地) */
   function fmtDeleted(t) {
-    if (!t) return '';
-    var d = new Date(String(t).replace(' ', 'T') + 'Z');
-    if (isNaN(d)) return String(t).slice(0, 16);
-    function pad(n) { return (n < 10 ? '0' : '') + n; }
-    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+    return window.Auth && Auth.fmtUtcLocal ? Auth.fmtUtcLocal(t) : String(t || '').slice(0, 16);
   }
 
   /* ---------- 回收站卡片 ---------- */
@@ -211,17 +210,15 @@
       cornerHtml(p, true) +
       '<div class="list-card__title-row">' +
         '<div class="list-card__title" title="' + Auth.esc(p.title) + '">' + Auth.esc(p.title) + '</div>' +
-        '<span class="list-card__year">' + Auth.esc(p.year) + '</span>' +
+        '<span class="list-card__year">' + Auth.esc(p.year || '年份待考') + '</span>' +
       '</div>' +
       '<div class="list-card__meta">' + metaLine(p) + '</div>' +
       '<div class="list-card__del">删除于 ' + Auth.esc(fmtDeleted(p.deleted_at)) + '</div>' +
       '<div class="list-card__actions">' +
-        '<button type="button" class="ghost-icon-btn" data-act="restore" title="恢复" aria-label="恢复">' +
-          (window.Icons ? Icons.get('restore') : '恢复') +
-        '</button> ' +
-        '<button type="button" class="ghost-icon-btn ghost-icon-btn--danger" data-act="purge" title="彻底删除" aria-label="彻底删除">' +
-          (window.Icons ? Icons.get('delete') : '彻底删除') +
-        '</button>' +
+        (window.Icons && Icons.buttonHtml
+          ? Icons.buttonHtml({ icon: 'restore', title: '恢复', label: '恢复', attrs: { 'data-act': 'restore' } }) + ' ' +
+            Icons.buttonHtml({ icon: 'delete', variant: 'danger', title: '彻底删除', label: '彻底删除', attrs: { 'data-act': 'purge' } })
+          : '') +
       '</div>';
     box.appendChild(card);
 
@@ -231,20 +228,16 @@
           if (r.ok) {
             if (window.AppDialog) AppDialog.toast('已成功恢复提交', { type: 'success' });
             load();
-          } else {
-            if (window.AppDialog) AppDialog.alert(r.data.error || '恢复失败', { title: '操作失败' });
-            else alert(r.data.error || '恢复失败');
+          } else if (window.AppDialog) {
+            AppDialog.toast(r.data.error || '恢复失败', { type: 'error' });
           }
         });
       };
       if (window.AppDialog) {
         AppDialog.confirm({
-          title: '恢复提交',
           message: '确定恢复这条提交「' + p.title + '」吗？',
           confirmText: '恢复'
         }).then(function (ok) { if (ok) doRestore(); });
-      } else {
-        if (confirm('恢复这条提交「' + p.title + '」?')) doRestore();
       }
     });
     card.querySelector('[data-act="purge"]').addEventListener('click', function () {
@@ -253,21 +246,17 @@
           if (r.ok) {
             if (window.AppDialog) AppDialog.toast('已彻底删除', { type: 'info' });
             load();
-          } else {
-            if (window.AppDialog) AppDialog.alert(r.data.error || '删除失败', { title: '操作失败' });
-            else alert(r.data.error || '删除失败');
+          } else if (window.AppDialog) {
+            AppDialog.toast(r.data.error || '删除失败', { type: 'error' });
           }
         });
       };
       if (window.AppDialog) {
         AppDialog.confirm({
-          title: '彻底删除提交',
           message: '彻底删除「' + p.title + '」？此操作不可恢复，将连同其关联的新歌提案一并清除。',
           confirmText: '彻底删除',
           danger: true
         }).then(function (ok) { if (ok) doPurge(); });
-      } else {
-        if (confirm('彻底删除「' + p.title + '」?此操作不可恢复,将连同其关联的新歌提案一并清除。')) doPurge();
       }
     });
   }
@@ -294,12 +283,13 @@
         var matchNote = (p.note || '').toLowerCase().indexOf(q) !== -1;
         var sName = singerMap[p.singer] || p.singer || '';
         var matchSinger = sName.toLowerCase().indexOf(q) !== -1;
+        var matchSubmitter = (p.submitted_by || '').toLowerCase().indexOf(q) !== -1;
         var matchSongs = false;
         var allSongs = (p.songs || []).concat(p.proposed_songs || []);
         for (var i = 0; i < allSongs.length; i++) {
           if (allSongs[i].toLowerCase().indexOf(q) !== -1) { matchSongs = true; break; }
         }
-        if (!matchTitle && !matchCity && !matchVenue && !matchYear && !matchDate && !matchType && !matchNote && !matchSinger && !matchSongs) {
+        if (!matchTitle && !matchCity && !matchVenue && !matchYear && !matchDate && !matchType && !matchNote && !matchSinger && !matchSubmitter && !matchSongs) {
           return false;
         }
       }

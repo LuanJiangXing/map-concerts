@@ -44,7 +44,27 @@ export async function handleAuth(request, env, url) {
   return json({ error: 'not found' }, 404);
 }
 
+function checkSameOrigin(request) {
+  const expected = new URL(request.url).origin;
+  const origin = request.headers.get('origin');
+  if (origin) {
+    if (origin !== expected) throw new HttpError(403, '跨站请求被拒绝');
+    return;
+  }
+  const referer = request.headers.get('referer');
+  if (referer) {
+    let refOrigin;
+    try {
+      refOrigin = new URL(referer).origin;
+    } catch {
+      throw new HttpError(403, '跨站请求被拒绝');
+    }
+    if (refOrigin !== expected) throw new HttpError(403, '跨站请求被拒绝');
+  }
+}
+
 async function handleRegister(request, env) {
+  checkSameOrigin(request);
   await checkRateLimit(env, 'reg:' + clientIP(request), 'register', 3600, 5);
   const body = await readBody(request);
   const username = String(body.username || '').trim();
@@ -73,11 +93,13 @@ async function handleRegister(request, env) {
 }
 
 async function handleLogin(request, env) {
+  checkSameOrigin(request);
   const body = await readBody(request);
   const username = String(body.username || '').trim();
   const password = String(body.password || '');
-  await checkRateLimit(env, 'login:' + username, 'login', 300, 10);
-  await checkRateLimit(env, 'login_ip:' + clientIP(request), 'login_ip', 300, 20);
+  const ip = clientIP(request);
+  await checkRateLimit(env, `login-ip:${ip}`, 'login_ip', 300, 30);
+  await checkRateLimit(env, `login:${ip}:${username}`, 'login', 300, 10);
 
   const { results } = await env.DB.prepare('SELECT id, username, role, password_hash, salt FROM users WHERE username = ?').bind(username).all();
   const u = results[0];
@@ -135,9 +157,13 @@ async function handlePassword(request, env) {
   const salt = randomHex(16);
   const hash = await hashPassword(newPw, salt);
   await env.DB.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE id = ?').bind(hash, salt, user.id).run();
-  // 改密后该用户全部旧会话失效
+  // 改密后该用户全部旧会话失效,同时清除客户端会话/CSRF/审核密码 Cookie
   await env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(user.id).run();
-  return json({ ok: true });
+  const res = json({ ok: true });
+  res.headers.append('Set-Cookie', cookieValue(request, SESSION_COOKIE, '', 0));
+  res.headers.append('Set-Cookie', cookieValue(request, CSRF_COOKIE, '', 0, { httpOnly: false }));
+  res.headers.append('Set-Cookie', cookieValue(request, ADMIN_KEY_COOKIE, '', 0));
+  return res;
 }
 
 /** 改登录用户名(全站生效,引用均按 user_id,无需回填)。

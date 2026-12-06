@@ -41,16 +41,39 @@
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
+  function safeHttpUrl(url) {
+    var s = String(url == null ? '' : url).trim();
+    if (!s) return '';
+    try {
+      var u = new URL(s);
+      return (u.protocol === 'https:' || u.protocol === 'http:') ? u.href : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
   var AVATAR_REV = 2;
   function avatarSrc(src) {
-    if (!src || src.charAt(0) !== '/') return src || '';
-    return src + (src.indexOf('?') < 0 ? '?v=' : '&v=') + AVATAR_REV;
+    var s = String(src == null ? '' : src).trim();
+    if (!s) return '';
+    if (/^\/(?!\/)/.test(s)) {
+      return s + (s.indexOf('?') < 0 ? '?v=' : '&v=') + AVATAR_REV;
+    }
+    if (/^https?:\/\//i.test(s)) {
+      return safeHttpUrl(s);
+    }
+    return '';
   }
 
   function cachedUser() {
     try { return JSON.parse(sessionStorage.getItem('auth_user') || 'null'); } catch (e) { return null; }
   }
+  function syncAuthAttr(u) {
+    if (u) document.documentElement.setAttribute('data-auth', 'in');
+    else document.documentElement.removeAttribute('data-auth');
+  }
   function saveUser(u) {
+    syncAuthAttr(u);
     try { if (u) sessionStorage.setItem('auth_user', JSON.stringify(u)); else sessionStorage.removeItem('auth_user'); } catch (e) {}
   }
   function navHtml(u) {
@@ -71,7 +94,9 @@
   /** 顶部导航:先按缓存立即渲染(进新页面登录态不闪),后台核对会话,有变化才更新 DOM */
   function renderAuthLink(el) {
     if (!el) return;
-    el.innerHTML = navHtml(cachedUser());
+    var cached = cachedUser();
+    syncAuthAttr(cached);
+    el.innerHTML = navHtml(cached);
     bindLogout(el);
     me(true).then(function (u) {
       var prev = cachedUser();
@@ -107,7 +132,11 @@
     function submit(mode) {
       var username = userEl.value.trim();
       var password = passEl.value;
-      if (!username || !password) { errEl.textContent = '请输入用户名和密码'; errEl.hidden = false; return; }
+      if (errEl) errEl.hidden = true;
+      if (!username || !password) {
+        if (window.AppDialog && AppDialog.toast) AppDialog.toast('请输入用户名和密码', { type: 'warning' });
+        return;
+      }
       (mode === 'login'
         ? Auth.request('POST', '/api/auth/login', { username: username, password: password })
         : Auth.request('POST', '/api/auth/register', { username: username, password: password })
@@ -116,12 +145,19 @@
           saveUser(r.data.user || cachedUser());
           location.reload();
         }
-        else { errEl.textContent = r.data.error || '失败,请重试'; errEl.hidden = false; }
+        else if (window.AppDialog && AppDialog.toast) {
+          AppDialog.toast(r.data.error || '失败，请重试', { type: 'error' });
+        }
       });
     }
     el.querySelector('[data-auth-do="login"]').addEventListener('click', function () { submit('login'); });
     el.querySelector('[data-auth-do="register"]').addEventListener('click', function () { submit('register'); });
-    passEl.addEventListener('keydown', function (e) { if (e.key === 'Enter') submit('login'); });
+    passEl.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') {
+        if (e.isComposing || e.keyCode === 229) return;
+        submit('login');
+      }
+    });
     userEl.focus();
   }
 
@@ -137,12 +173,38 @@
     return current || cachedUser();
   }
 
+  /** 日期排序权重: 'YYYY-MM-DD' / 'YYYYMMDD' -> YYYYMMDD; 'YYYY-MM' -> YYYYMM00; 'YYYY' -> YYYY0000; 缺失回退 year 或 fallback */
+  function dateRank(p, fallback) {
+    var fb = fallback !== undefined ? fallback : -1;
+    var d = String(p && p.date != null ? p.date : '').trim();
+    var m = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/.exec(d) || /^(\d{4})(\d{2})(\d{2})$/.exec(d);
+    if (m) return (+m[1]) * 10000 + (+m[2]) * 100 + (+m[3]);
+    var ym = /^(\d{4})[-/.](\d{1,2})$/.exec(d);
+    if (ym) return (+ym[1]) * 10000 + (+ym[2]) * 100;
+    var y = /^(\d{4})$/.exec(d);
+    if (y) return (+y[1]) * 10000;
+    var fy = p ? Number(p.year) : NaN;
+    return (isFinite(fy) && fy >= 1000) ? fy * 10000 : fb;
+  }
+
+  /** UTC 时间串('YYYY-MM-DD HH:MM:SS') → 本地 'YYYY-MM-DD HH:mm' */
+  function fmtUtcLocal(t) {
+    if (!t) return '';
+    var d = new Date(String(t).replace(' ', 'T') + 'Z');
+    if (isNaN(d)) return String(t).slice(0, 16);
+    function pad(n) { return (n < 10 ? '0' : '') + n; }
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
   window.Auth = {
     me: me,
     currentUser: currentUser,
     cachedUser: cachedUser,
     request: request,
     esc: esc,
+    safeHttpUrl: safeHttpUrl,
+    dateRank: dateRank,
+    fmtUtcLocal: fmtUtcLocal,
     avatarSrc: avatarSrc,
     renderAuthLink: renderAuthLink,
     renderAuthForm: renderAuthForm,

@@ -3,30 +3,31 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="dark">
 <title>现场档案馆</title>
-<meta name="description" content="陶喆(David Tao)演出全纪录:演唱会 / 音乐节 / 现场视频、照片、剪辑的聚合档案。社区提交,管理员审核。">
+<meta name="description" content="现场档案馆（Live Concerts Map）：华语歌手演唱会、音乐节、歌友会与现场录像的地图化聚合档案，支持社区共创补充。">
 <link rel="icon" href="/favicon.svg">
 <script src="/js/boot.js"></script>
 <link rel="stylesheet" href="/css/tokens.css">
-<link rel="stylesheet" href="/css/style.css">
+<link rel="stylesheet" href="/css/style.css?v=20261111g">
 </head>
 <body>
 <!-- chrome:nav -->
 <nav class="topnav"><div class="wrap">
   <a class="topnav__brand" href="/">现场档案馆</a>
   <span class="topnav__links">
-    <a href="/submit">提交演出</a>
-    <a href="/my-submissions">我的提交</a>
+    <a href="/#recent-updates">最新收录</a>
+    <a href="/submit" data-auth-only>提交演出</a>
+    <a href="/my-submissions" data-auth-only>我的提交</a>
     <span id="auth-link"></span>
     <button type="button" id="theme-toggle" class="theme-toggle" aria-label="切换到日间主题" aria-pressed="false" title="切换到日间主题"><svg class="theme-toggle__sun" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg><svg class="theme-toggle__moon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></button>
   </span>
 </div></nav>
 <!-- /chrome:nav -->
 
-<header class="site-head">
+<header class="site-head site-head--home">
   <div class="wrap">
-    <h1 class="brand-zh">现场档案馆</h1>
-    <p class="brand-en">LIVE CONCERTS MAP</p>
+    <h1 class="sr-only">现场档案馆 · Live Concerts Map</h1>
     <div class="hero-stats" id="hero-stats" hidden>
       <div class="hero-stats__count">
         <span class="hero-stats__num" id="hero-live-count">0</span>
@@ -43,8 +44,42 @@
 <main class="wrap">
   <div id="home-loading" class="loading-box">加载中…</div>
   <div id="home-content" class="home-content">
+    <div id="today-banner" class="today-banner" role="button" tabindex="0" aria-label="那年今日演出回顾" hidden>
+      <div class="today-banner__content">
+        <div class="today-banner__left">
+          <span class="today-banner__badge">那年今日</span>
+          <span class="today-banner__text" id="today-banner-text"></span>
+        </div>
+      </div>
+    </div>
     <section id="home-masthead" class="masthead" aria-label="主推歌手"></section>
     <section id="home-directory" class="directory" aria-label="其他歌手"></section>
+    <section class="recent-updates" id="recent-updates" aria-label="最新收录动态" hidden>
+      <div class="recent-updates__header">
+        <div class="recent-updates__title-group">
+          <h2 class="recent-updates__title">最新收录动态</h2>
+          <span class="recent-updates__badge">Recent Updates</span>
+        </div>
+        <div class="recent-updates__filter" id="recent-filter" role="tablist" aria-label="筛选最新收录" data-auth-only>
+          <button type="button" class="recent-filter-btn is-active" id="recent-filter-all" role="tab" aria-selected="true" aria-controls="recent-list">全部</button>
+          <button type="button" class="recent-filter-btn" id="recent-filter-mine" role="tab" aria-selected="false" aria-controls="recent-list">我的收录</button>
+        </div>
+      </div>
+      <div class="recent-timeline" id="recent-list"></div>
+      <div class="recent-updates__loading" id="recent-loading">
+        <span>加载最新收录…</span>
+      </div>
+      <div class="recent-updates__empty" id="recent-empty" hidden>
+        <span>暂无审核通过的演出记录</span>
+      </div>
+      <div class="recent-updates__gate" id="recent-gate" hidden>
+        <p>登录后即可查看您提交并已审核通过的演出记录</p>
+        <a href="/profile" class="btn btn--sm">前往登录</a>
+      </div>
+      <div class="recent-updates__note" id="recent-note" hidden>
+        <span id="recent-note-text"></span> <a href="/submit" id="recent-note-link">提交一场演出 →</a>
+      </div>
+    </section>
     <section id="home-constellation" class="constellation-section" aria-label="贡献者星图" hidden style="display: none;">
       <div class="constellation-head">
         <h2 class="constellation-title">贡献者星图</h2>
@@ -67,14 +102,31 @@
 </footer>
 <!-- /chrome:foot -->
 
+<div id="today-modal" class="today-modal" role="dialog" aria-modal="true" aria-labelledby="today-modal-title" hidden>
+  <div class="today-modal__backdrop" id="today-modal-backdrop"></div>
+  <div class="today-modal__dialog">
+    <header class="today-modal__head">
+      <div class="today-modal__title-group">
+        <span class="today-modal__badge">TODAY IN HISTORY</span>
+        <h2 id="today-modal-title" class="today-modal__title">那年今日 · <span id="today-modal-date"></span></h2>
+      </div>
+      <button type="button" id="today-modal-close" class="today-modal__close" aria-label="关闭"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+    </header>
+    <div class="today-modal__body">
+      <div id="today-modal-list" class="today-modal__list"></div>
+    </div>
+  </div>
+</div>
+
 <script defer src="/js/auth.js"></script>
 <script defer src="/js/avatars.js"></script>
 <script defer src="/js/icons.js"></script>
 <script defer src="/js/dialog.js"></script>
+<script defer src="/js/portrait-upload.js"></script>
 <script defer src="/js/singer-request.js"></script>
 <script defer src="/js/yearbar.js"></script>
 <script defer src="/js/constellation.js?v=20261028"></script>
-<script defer src="/js/home.js?v=20261028"></script>
+<script defer src="/js/home.js?v=20261111d"></script>
 <script defer src="/js/analytics.js"></script>
 <script defer src="/js/theme.js"></script>
 </body>
